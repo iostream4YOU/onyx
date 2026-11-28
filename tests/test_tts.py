@@ -1,0 +1,76 @@
+import threading
+import time
+
+import numpy as np
+
+from onyx.voice.speech_text import to_speech
+from onyx.voice.tts import Speaker
+
+
+class FakeEngine:
+    neural = True
+    sample_rate = 1000
+    voice = "fake"
+    name = "fake"
+
+    def __init__(self, delay=0.0):
+        self.delay = delay
+        self.texts = []
+
+    def synth(self, text):
+        time.sleep(self.delay)
+        self.texts.append(text)
+        return np.ones(len(text) * 10, dtype=np.float32)
+
+
+def make(delay=0.0, play_delay=0.0):
+    played = []
+
+    def output(audio, sr, cancelled):
+        for _ in range(5):
+            if cancelled():
+                return
+            time.sleep(play_delay / 5)
+        played.append(len(audio))
+
+    eng = FakeEngine(delay)
+    return Speaker(engine=eng, output=output), eng, played
+
+
+def test_sentences_stream_in_order_and_speaking_tracks_the_queue():
+    sp, eng, played = make()
+    for chunk in ["Spotify is ", "open. Now play", "ing your ", "mix! Enj", "oy"]:
+        sp.feed(chunk)
+    sp.flush()
+    sp.wait(5)
+    assert eng.texts == ["Spotify is open.", "Now playing your mix!", "Enjoy"]
+    assert len(played) == 3 and not sp.speaking
+
+
+def test_synthesis_overlaps_playback():
+    sp, eng, played = make(delay=0.1, play_delay=0.1)
+    t = time.perf_counter()
+    sp.say("One. Two. Three. Four.")
+    sp.wait(5)
+    # Serial would be 4 x (0.1 + 0.1) = 0.8 s; pipelined is about 0.5 s.
+    assert time.perf_counter() - t < 0.7 and len(played) == 4
+
+
+def test_stop_cuts_speech_off_quickly():
+    sp, eng, played = make(delay=0.02, play_delay=0.3)
+    sp.say("First sentence here. Second one. Third one. Fourth one.")
+    time.sleep(0.1)
+    t = time.perf_counter()
+    sp.stop()
+    sp.wait(2)
+    assert time.perf_counter() - t < 0.4 and not sp.speaking
+    assert len(played) < 4
+
+
+def test_text_is_rewritten_for_speech():
+    assert to_speech("Meeting at 17:00, it's 24°C.") == "Meeting at 5 PM, it's 24 degrees."
+    assert to_speech("Text +15551234567 now") == "Text plus 1, 5 5 5, 1 2 3, 4 5 6 7 now"
+    assert to_speech("**Done** 18% of 2450") == "Done 18 percent of 2450"
+    assert to_speech("Lunch on 2026-11-29T13:00") == "Lunch on November 29 at 1 PM"
+    assert to_speech("See https://www.github.com/me/repo") == "See github.com"
+    assert to_speech("Code: 8:30 am stays") == "Code: 8:30 am stays"

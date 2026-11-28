@@ -1,0 +1,9 @@
+.venv/
+__pycache__/
+*.egg-info/
+.pytest_cache/
+.DS_Store
+build/
+# Benchmark runs stay local; the latest summary is published.
+bench/results/*
+!bench/results/latest.md

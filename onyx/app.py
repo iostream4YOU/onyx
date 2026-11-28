@@ -1,0 +1,81 @@
+"""Wires the pieces together: model, tools, policy, journal, memory, traces."""
+
+from __future__ import annotations
+
+import collections
+import json
+import time
+
+from onyx import runtime
+from onyx.agent.loop import Agent, ConfirmFn, TurnResult
+from onyx.config import Config, get_config
+from onyx.mac.osa import frontmost_app
+from onyx.safety.policy import Policy
+from onyx.tools import load_all
+
+HUMAN = {
+    "send_text_message": "text {to}: “{text}”",
+    "run_shell": "run the command: {command}",
+    "run_shortcut": "run the “{name}” shortcut",
+    "click_element": "click “{label}”",
+    "press_keys": "press {keys}",
+    "move_to_trash": "move {path} to the Trash",
+    "move_file": "move {source} to {destination}",
+    "write_file": "write to {path}",
+    "remember": "remember: {fact}",
+}
+
+
+def humanize(name: str, args: dict) -> str:
+    """Plain-English description of an action, for confirmation prompts."""
+    tpl = HUMAN.get(name)
+    if tpl:
+        if name == "click_element" and not args.get("label"):
+            from onyx.tools.ui import _snapshot
+
+            eid = int(args.get("element_id") or 0)
+            args = {**args, "label": _snapshot[eid][2] if eid in _snapshot else f"element {eid}"}
+        return tpl.format_map(collections.defaultdict(str, args))
+    pretty = ", ".join(f"{k}={v!r}" for k, v in args.items())
+    return f"{name.replace('_', ' ')}({pretty})"
+
+
+def build_agent(confirm: ConfirmFn, cfg: Config | None = None, llm=None) -> Agent:
+    cfg = cfg or get_config()
+    if llm is None:
+        from onyx.llm.mlx_backend import MLXModel
+
+        llm = MLXModel(cfg.model, max_tokens=cfg.max_tokens, temperature=cfg.temperature)
+    return Agent(
+        llm,
+        load_all(),
+        policy=Policy(cfg.auto_approve_changes),
+        journal=runtime.journal(),
+        confirm=confirm,
+        describe=humanize,
+        memory=runtime.memory(),
+        max_steps=cfg.max_steps,
+        tool_output_chars=cfg.tool_output_chars,
+        history_token_budget=cfg.history_token_budget,
+        context_fn=lambda: {"front_app": frontmost_app()},
+    )
+
+
+def write_trace(request: str, result: TurnResult, extra: dict | None = None, cfg: Config | None = None) -> None:
+    cfg = cfg or get_config()
+    rec = {"ts": time.time(), "request": request, "answer": result.text, **result.trace(), **(extra or {})}
+    with cfg.traces_path.open("a") as f:
+        f.write(json.dumps(rec) + "\n")
+
+
+def load_traces(cfg: Config | None = None) -> list[dict]:
+    cfg = cfg or get_config()
+    if not cfg.traces_path.exists():
+        return []
+    out = []
+    for line in cfg.traces_path.read_text().splitlines():
+        try:
+            out.append(json.loads(line))
+        except json.JSONDecodeError:
+            pass
+    return out

@@ -1,0 +1,39 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "onyx"
+version = "0.1.0"
+description = "A private, on-device voice agent for macOS. Local LLM, local speech, real Mac actions, with a safety layer and undo."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "mlx-lm>=0.20",
+    "faster-whisper>=1.0",
+    "sounddevice>=0.4",
+    "numpy",
+    "rich>=13",
+    "prompt_toolkit>=3",
+    "pyobjc-core",
+    "pyobjc-framework-Cocoa",
+    "pyobjc-framework-ApplicationServices",
+    "pyobjc-framework-Quartz",
+    "pyobjc-framework-EventKit",
+    "pyobjc-framework-Vision",
+    "pyobjc-framework-ScreenCaptureKit",
+    "pyobjc-framework-CoreMedia",
+    "pyobjc-framework-libdispatch",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8"]
+
+[project.scripts]
+onyx = "onyx.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["onyx*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

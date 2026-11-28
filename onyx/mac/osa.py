@@ -1,0 +1,76 @@
+"""AppleScript and small macOS helpers, with permission errors turned into fixes."""
+
+from __future__ import annotations
+
+import subprocess
+
+
+class MacError(RuntimeError):
+    pass
+
+
+_HINTS = [
+    ("-1743", "macOS blocked Onyx from controlling that app. Allow it in System Settings > Privacy & Security > Automation."),
+    ("not allowed to send keystrokes", "Onyx needs Accessibility access. Allow it in System Settings > Privacy & Security > Accessibility."),
+    ("assistive access", "Onyx needs Accessibility access. Allow it in System Settings > Privacy & Security > Accessibility."),
+    ("-25211", "Onyx needs Accessibility access. Allow it in System Settings > Privacy & Security > Accessibility."),
+    ("-600", "That app isn't running."),
+    ("-1728", "That app doesn't have what I was looking for (no window or item)."),
+]
+
+
+def _explain(err: str) -> str:
+    for needle, hint in _HINTS:
+        if needle in err:
+            return hint
+    return err.strip().splitlines()[-1] if err.strip() else "AppleScript failed"
+
+
+def applescript(script: str, timeout: float = 15) -> str:
+    try:
+        p = subprocess.run(["osascript", "-e", script], capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired as e:
+        raise MacError("That took too long. macOS may be waiting for a permission prompt.") from e
+    if p.returncode != 0:
+        raise MacError(_explain(p.stderr))
+    return p.stdout.strip()
+
+
+def q(s: str) -> str:
+    """Quote a Python string as an AppleScript string literal."""
+    return '"' + s.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def run(cmd: list[str], timeout: float = 15) -> str:
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired as e:
+        raise MacError(f"{cmd[0]} timed out") from e
+    if p.returncode != 0:
+        raise MacError((p.stderr or p.stdout).strip() or f"{cmd[0]} failed")
+    return p.stdout.strip()
+
+
+def frontmost_app() -> str:
+    try:
+        from AppKit import NSWorkspace
+
+        app = NSWorkspace.sharedWorkspace().frontmostApplication()
+        return str(app.localizedName()) if app else ""
+    except Exception:
+        return ""
+
+
+def running_apps() -> list:
+    from AppKit import NSWorkspace
+
+    # activationPolicy 0 = regular apps with a Dock icon
+    return [a for a in NSWorkspace.sharedWorkspace().runningApplications() if a.activationPolicy() == 0]
+
+
+def find_running(name: str):
+    n = name.lower()
+    for a in running_apps():
+        if str(a.localizedName() or "").lower() == n:
+            return a
+    return None
