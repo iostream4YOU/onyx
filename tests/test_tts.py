@@ -48,12 +48,25 @@ def test_sentences_stream_in_order_and_speaking_tracks_the_queue():
 
 
 def test_synthesis_overlaps_playback():
-    sp, eng, played = make(delay=0.1, play_delay=0.1)
-    t = time.perf_counter()
-    sp.say("One. Two. Three. Four.")
-    sp.wait(5)
-    # Serial would be 4 x (0.1 + 0.1) = 0.8 s; pipelined is about 0.5 s.
-    assert time.perf_counter() - t < 0.7 and len(played) == 4
+    """Sentence 2 must be synthesized while sentence 1 is still playing (checked by ordering, not wall time)."""
+    log = []
+
+    class Eng(FakeEngine):
+        def synth(self, text):
+            log.append(("synth-start", text))
+            return super().synth(text)
+
+    def output(audio, sr, cancelled):
+        log.append(("play-start", len(audio)))
+        time.sleep(0.15)
+        log.append(("play-end", len(audio)))
+
+    sp = Speaker(engine=Eng(delay=0.02), output=output)
+    sp.say("One. Two. Three.")
+    sp.wait(10)
+    first_play_end = log.index(next(e for e in log if e[0] == "play-end"))
+    second_synth = log.index(("synth-start", "Two."))
+    assert second_synth < first_play_end
 
 
 def test_stop_cuts_speech_off_quickly():
