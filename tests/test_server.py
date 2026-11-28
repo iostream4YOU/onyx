@@ -74,7 +74,7 @@ def test_deny_from_the_app_blocks_the_action():
 def test_commands():
     s, buf = make([])
     s.handle({"type": "ask", "text": "  open notes "})
-    assert s.requests.get_nowait() == ("open notes", "typed")
+    assert s.requests.get_nowait() == ("open notes", "typed", [])
     s.handle({"type": "ask", "text": "   "})
     assert s.requests.empty()
     s.handle({"type": "listen"})

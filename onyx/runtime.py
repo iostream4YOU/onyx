@@ -8,6 +8,7 @@ from onyx.safety.journal import Journal
 
 _memory: MemoryStore | None = None
 _journal: Journal | None = None
+_attachments = None
 
 
 def memory() -> MemoryStore:
@@ -30,3 +31,13 @@ def override(memory_store: MemoryStore | None = None, journal_obj: Journal | Non
         _memory = memory_store
     if journal_obj is not None:
         _journal = journal_obj
+
+
+def attachments():
+    """Files attached to the current conversation."""
+    global _attachments
+    if _attachments is None:
+        from onyx.documents.store import AttachmentStore
+
+        _attachments = AttachmentStore()
+    return _attachments

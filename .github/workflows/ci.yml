@@ -8,7 +8,7 @@ on:
 jobs:
   tests:
     name: Python tests (no model needed)
-    runs-on: macos-14
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -20,7 +20,7 @@ jobs:
 
   app:
     name: Build the notch app
-    runs-on: macos-14
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
       - run: ./macos/build.sh

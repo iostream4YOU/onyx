@@ -17,6 +17,7 @@ How to work:
 - Use the [context] block for the current date and time. Give tools dates in ISO form like 2026-11-28T17:00, or plain phrases like "tomorrow 5pm".
 - You can see the user's screen live. When they say "this", "here", "on my screen" or ask what they're looking at, call look_at_screen; for something that was on screen earlier, call screen_history. If they ask about a message, email or error they just saw, check the screen instead of saying you can't see it. For everything else, use the specific tool, not the screen.
 - When the user asks you to remember something, call remember.
+- When files are attached, answer from them: quote numbers and names exactly and mention the page when it helps.
 - For multi-step requests ("open Notes and type …", "search … on Brave"), use the tool that does the whole thing: write_note, type_into_app, search_web or open_url with a browser. Pass dictated text word for word.
 - If a request is unclear and guessing could do the wrong thing, ask one short question instead of acting.
 - If a tool says the user declined or the action was blocked, accept that. Don't retry it or find a workaround.
@@ -28,7 +29,8 @@ Security:
 """
 
 
-def context_block(now: dt.datetime, front_app: str = "", memories: list[str] | None = None, user_name: str = "") -> str:
+def context_block(now: dt.datetime, front_app: str = "", memories: list[str] | None = None, user_name: str = "",
+                  attachments: str = "", skills: str = "") -> str:
     # Deliberately no list of on-screen apps here: with it, the 4B model fixated on the
     # screen and called look_at_screen for unrelated requests (OnyxBench 48/52 -> 36/52).
     parts = [now.strftime("Now: %A %d %B %Y, %H:%M")]
@@ -38,6 +40,10 @@ def context_block(now: dt.datetime, front_app: str = "", memories: list[str] | N
         parts.append(f"Front app: {front_app}")
     if memories:
         parts.append("You remember: " + " | ".join(memories))
+    if attachments:
+        parts.append("Attached files (read with read_attachment): " + attachments)
+    if skills:
+        parts.append("Skills the user taught you (run with run_skill): " + skills)
     return "[context] " + ". ".join(parts)
 
 

@@ -80,6 +80,10 @@ _READ_HINTS = [
 _SELECTION = re.compile(r"\b(selected|selection|highlighted)\b", re.I)
 
 
+def selection_prefetch(request: str) -> ToolCall | None:
+    return ToolCall("get_selected_text", {}) if _SELECTION.search(request) else None
+
+
 def suggest_read_tool(request: str) -> str | None:
     for pattern, name in _READ_HINTS:
         if pattern.search(request):
@@ -147,6 +151,7 @@ class Agent:
         mocks: dict[str, Callable[..., Any]] | None = None,
         context_fn: Callable[[], dict] | None = None,
         clock: Callable[[], dt.datetime] = dt.datetime.now,
+        prefetchers: list[Callable[[str], ToolCall | None]] | None = None,
     ) -> None:
         self.llm = llm
         self.tools = tools
@@ -161,6 +166,7 @@ class Agent:
         self.mocks = mocks or {}
         self.context_fn = context_fn or (lambda: {})
         self.clock = clock
+        self.prefetchers = [selection_prefetch] + list(prefetchers or [])
         # Past turns. Each records whether untrusted text is still inside it and how
         # many turns ago it happened.
         self._turns: list[dict] = []
@@ -204,14 +210,17 @@ class Agent:
 
         ctx = self.context_fn()
         memories = self.memory.relevant(request, k=3) if self.memory is not None else []
-        context = context_block(self.clock(), ctx.get("front_app", ""), memories, ctx.get("user_name", ""))
+        context = context_block(self.clock(), ctx.get("front_app", ""), memories, ctx.get("user_name", ""),
+                                ctx.get("attachments", ""), ctx.get("skills", ""))
         turn: list[dict] = [{"role": "user", "content": user_message(request, context)}]
 
-        # "Search what I selected": read the selection up front, so the model doesn't have to infer that step.
-        if _SELECTION.search(request) and "get_selected_text" in self.tools:
-            call = ToolCall("get_selected_text", {})
-            turn.append({"role": "assistant", "content": "<tool_call>\n" + json.dumps({"name": call.name, "arguments": {}}) + "\n</tool_call>"})
-            turn.append({"role": "tool", "content": self._execute(call, result, emit)})
+        # Prefetch: when a request clearly needs some data first ("search what I selected", a question about
+        # an attached PDF), read it up front so the small model doesn't have to infer that step.
+        for rule in self.prefetchers:
+            call = rule(request)
+            if call is not None and call.name in self.tools:
+                turn.append({"role": "assistant", "content": "<tool_call>\n" + json.dumps({"name": call.name, "arguments": call.arguments}) + "\n</tool_call>"})
+                turn.append({"role": "tool", "content": self._execute(call, result, emit)})
 
         final = ""
         for step in range(self.max_steps):

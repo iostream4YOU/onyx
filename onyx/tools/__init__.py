@@ -7,6 +7,7 @@ def load_all() -> ToolRegistry:
     # Imported for their side effect of registering tools.
     from onyx.tools import (  # noqa: F401
         apps,
+        attachments,
         files,
         media,
         memory_tools,

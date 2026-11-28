@@ -186,21 +186,34 @@ def cmd_chat(args) -> None:
                 cmd_log(argparse.Namespace(n=10))
             elif c == "memory":
                 cmd_memory(None)
+            elif c == "attach":
+                attach(text.split(maxsplit=1)[1:] if " " in text else [])
             elif c == "screen":
                 from onyx.vision.live import get_watcher
 
                 w = get_watcher()
                 console.print(f"[dim]Screen: {w.status()}[/]\n{w.timeline(5)}")
             else:
-                console.print("/undo  /log  /memory  /screen  /reset  /quit")
+                console.print("/attach <file>  /undo  /log  /memory  /screen  /reset  /quit")
             continue
         if speaker is not None:
             speaker.stop()
         run_turn(agent, text, speaker)
 
 
+def attach(paths) -> None:
+    for p in paths or []:
+        with console.status(f"Reading {p}…"):
+            try:
+                doc = runtime.attachments().add(p)
+                console.print(f"[dim]📎 {doc.summary()}[/]")
+            except Exception as e:
+                console.print(f"[red]Couldn't read {p}: {e}[/]")
+
+
 def cmd_ask(args) -> None:
     agent = load_agent(typed_confirm if sys.stdin.isatty() else (lambda w, y: False))
+    attach(args.attach)
     speaker = None
     if args.speak:
         from onyx.voice.tts import Speaker
@@ -468,6 +481,7 @@ def main(argv: list[str] | None = None) -> None:
     a = sub.add_parser("ask", help="one request, then exit (good for hotkeys and Shortcuts)")
     a.add_argument("request", nargs="+")
     a.add_argument("--speak", action="store_true")
+    a.add_argument("--attach", action="append", metavar="FILE", help="attach a PDF, image or document (repeatable)")
     ap = sub.add_parser("app", help="launch ONYX in the MacBook notch (builds the app the first time)")
     ap.add_argument("--rebuild", action="store_true")
     vo = sub.add_parser("voices", help="list, preview (--play) and choose (--set) ONYX's voice")

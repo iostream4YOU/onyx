@@ -65,7 +65,7 @@ class Server:
         self.out = out
         self.cfg = cfg or get_config()
         self._out_lock = threading.Lock()
-        self.requests: queue.Queue[tuple[str, str]] = queue.Queue()
+        self.requests: queue.Queue[tuple] = queue.Queue()
         self.confirms: dict[str, dict] = {}
         self.busy = threading.Event()
         self.listen_now = threading.Event()
@@ -144,8 +144,15 @@ class Server:
         t = cmd.get("type")
         if t == "ask":
             text = str(cmd.get("text", "")).strip()
-            if text:
-                self.requests.put((text, "typed"))
+            files = [str(f) for f in cmd.get("attachments", []) if f]
+            if text or files:
+                self.requests.put((text or "Summarize the attached file.", "typed", files))
+        elif t == "detach":
+            from onyx import runtime
+
+            name = str(cmd.get("name", ""))
+            runtime.attachments().clear() if not name else runtime.attachments().remove(name)
+            self.send("attachments", files=[d.summary() for d in runtime.attachments().docs.values()])
         elif t == "listen":
             if self.speaker:
                 self.speaker.stop()
@@ -186,11 +193,14 @@ class Server:
     def _worker(self) -> None:
         while not self.quit.is_set():
             try:
-                text, source = self.requests.get(timeout=0.5)
+                item = self.requests.get(timeout=0.5)
             except queue.Empty:
                 continue
+            text, source, files = (item + ([],))[:3] if len(item) == 2 else item
             self.busy.set()
             try:
+                if files:
+                    self.ingest(files)
                 self.run_request(text, source)
             except Exception as e:
                 traceback.print_exc()
@@ -198,6 +208,21 @@ class Server:
             finally:
                 self.busy.clear()
                 self.set_state("idle")
+
+    def ingest(self, files: list[str]) -> None:
+        """Read attached files before answering; the app shows progress on each file's chip."""
+        from onyx import runtime
+
+        for f in files:
+            name = f.rsplit("/", 1)[-1]
+            self.set_state("reading", name)
+            self.send("attachment", name=name, path=f, status="reading")
+            try:
+                doc = runtime.attachments().add(
+                    f, progress=lambda i, n, name=name: self.send("attachment", name=name, path=f, status=f"page {i}/{n}"))
+                self.send("attachment", name=name, path=f, status="ready", summary=doc.summary())
+            except Exception as e:
+                self.send("attachment", name=name, path=f, status="error", summary=str(e))
 
     def run_request(self, text: str, source: str) -> None:
         from onyx import runtime

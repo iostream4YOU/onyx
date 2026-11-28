@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import collections
 import json
+import re
 import time
 
 from onyx import runtime
@@ -40,6 +41,33 @@ def humanize(name: str, args: dict) -> str:
     return f"{name.replace('_', ' ')}({pretty})"
 
 
+_ATTACH_REF = re.compile(
+    r"\b(pdf|document|doc|file|image|photo|picture|screenshot|scan|attach\w*|page|receipt|invoice|resume|cv|slide|this|it|"
+    r"summar\w*|according)\b", re.I)
+
+
+def attachment_prefetch(request: str):
+    """With files attached, read the parts relevant to the question before the model starts."""
+    from onyx.agent.parse import ToolCall
+
+    store = runtime.attachments()
+    if not store.docs or not (store.fresh or _ATTACH_REF.search(request)):
+        return None
+    store.fresh.clear()
+    return ToolCall("read_attachment", {"question": request})
+
+
+def live_context() -> dict:
+    ctx = {"front_app": frontmost_app(), "attachments": runtime.attachments().context_line()}
+    try:
+        from onyx.teach.skills import skills_line
+
+        ctx["skills"] = skills_line()
+    except Exception:
+        pass
+    return ctx
+
+
 def build_agent(confirm: ConfirmFn, cfg: Config | None = None, llm=None) -> Agent:
     cfg = cfg or get_config()
     if llm is None:
@@ -57,7 +85,8 @@ def build_agent(confirm: ConfirmFn, cfg: Config | None = None, llm=None) -> Agen
         max_steps=cfg.max_steps,
         tool_output_chars=cfg.tool_output_chars,
         history_token_budget=cfg.history_token_budget,
-        context_fn=lambda: {"front_app": frontmost_app()},
+        context_fn=live_context,
+        prefetchers=[attachment_prefetch],
     )
 
 
