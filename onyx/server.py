@@ -80,6 +80,11 @@ class Server:
         self.mic = None
         self.asr = None
         self._last_level = 0.0
+        from onyx.voice.bridge import AppAudio
+
+        self.audio = AppAudio(self.send)  # echo-cancelled mic + playback through the app
+        self.cancel = threading.Event()  # set when the user talks over a request in progress
+        self.panel_open = False
 
     # ------------------------------------------------------------------ output
 
@@ -115,6 +120,8 @@ class Server:
             self.set_state("starting", "Warming up")
             self.agent.warmup(cache_dir=self.cfg.data_dir / "cache")
             self.speaker = Speaker(self.cfg.voice)
+            sp = self.speaker
+            sp._output = lambda a, sr, c: self.audio.play(a, sr, c) if self.audio.ready else sp.play_local(a, sr, c)
             screen = self._start_screen()
             self.send("ready", name=NAME, model=self.cfg.model.split("/")[-1], tools=len(self.agent.tools),
                       screen=screen, hands_free=self.hands_free, speak=self.speak)
@@ -157,6 +164,20 @@ class Server:
             if self.speaker:
                 self.speaker.stop()
             self.listen_now.set()
+            if self.audio.ready:
+                self.follow_up_until = time.time() + 6
+                self.set_state("listening")
+        elif t == "mic":
+            self.audio.feed_mic(cmd.get("pcm", ""))
+        elif t == "played":
+            self.audio.on_played(int(cmd.get("id", 0)))
+        elif t == "audio_ready":
+            self.audio.ready, self.audio.aec = True, bool(cmd.get("aec"))
+            self.send("voice", status="duplex" if self.audio.aec else "ready", wake_words=self.cfg.wake_words)
+        elif t == "audio_stopped":
+            self.audio.ready = False
+        elif t == "panel":
+            self.panel_open = bool(cmd.get("open"))
         elif t == "confirm_reply":
             self.answer_confirm(str(cmd.get("id")), bool(cmd.get("approve")))
         elif t == "stop":
@@ -198,6 +219,7 @@ class Server:
                 continue
             text, source, files = (item + ([],))[:3] if len(item) == 2 else item
             self.busy.set()
+            self.cancel.clear()
             try:
                 if files:
                     self.ingest(files)
@@ -258,7 +280,10 @@ class Server:
                     sp.stop()
                 self.send("retract")
 
-        result = self.agent.run(text, on_text=on_text, on_event=on_event)
+        result = self.agent.run(text, on_text=on_text, on_event=on_event, cancel=self.cancel)
+        if result.cancelled:
+            self.send("cancelled")
+            return
         if sp:
             if result.streamed:
                 sp.flush()
@@ -283,7 +308,7 @@ class Server:
         self.set_state("waiting")
         if self.speak and self.speaker:
             self.speaker.say(f"Should I {what}?")
-        if self.source == "voice" and self.mic is not None:
+        if self.source == "voice" and self.mic is not None and not self.audio.ready:
             threading.Thread(target=self._voice_confirm, args=(cid,), daemon=True).start()
         entry["ev"].wait(120)
         self.confirms.pop(cid, None)
@@ -334,6 +359,9 @@ class Server:
         from onyx.voice.asr import strip_wake_word
 
         while not self.quit.is_set():
+            if self.audio.ready:
+                self._duplex()
+                continue
             try:
                 if self.busy.is_set() or (self.speaker and self.speaker.speaking):
                     time.sleep(0.1)
@@ -369,6 +397,105 @@ class Server:
                 traceback.print_exc()
                 self.send("error", message=f"voice: {e}")
                 time.sleep(1)
+
+    # ------------------------------------------------------------------ full duplex
+
+    def _engaged(self) -> bool:
+        """True when speech is clearly meant for ONYX, so no wake word is needed."""
+        return (bool(self.speaker and self.speaker.speaking) or self.busy.is_set() or self.listen_now.is_set()
+                or bool(self.confirms) or time.time() < self.follow_up_until)
+
+    def _duplex(self) -> None:
+        """Always-on conversation loop over the app's echo-cancelled mic.
+
+        Speech starts -> if ONYX is talking, it stops mid-sentence (barge-in); if it's
+        still thinking, that request is dropped. Speech ends after a short pause -> the
+        utterance is transcribed and handled. Needs a wake word only when idle."""
+        import collections
+
+        import numpy as np
+
+        from onyx.voice.asr import strip_wake_word
+        from onyx.voice.vad import SpeechDetector
+
+        det = SpeechDetector()
+        pre: collections.deque = collections.deque(maxlen=12)  # 360 ms of pre-roll
+        frames: list = []
+        capturing = engaged = False
+        silence = 0
+        votes: collections.deque = collections.deque(maxlen=9)
+        while self.audio.ready and not self.quit.is_set():
+            blk = self.audio.read(1.0)
+            if blk is None:
+                continue
+            speaking = bool(self.speaker and self.speaker.speaking)
+            # Be stricter while ONYX talks: residual echo must not trigger a barge-in.
+            speech = det.is_speech(blk, 0.65 if speaking else 0.5)
+            votes.append(speech)
+            if capturing or self.state == "listening":
+                self._level(float(np.sqrt(np.mean(np.square(blk)))))
+            if not capturing:
+                pre.append(blk)
+                if self.listen_now.is_set() and self.state != "listening":
+                    self.set_state("listening")
+                # Sliding vote: speech has short dips between syllables, so count recent windows.
+                recent = list(votes)
+                started = sum(recent[-9:]) >= 6 if speaking else sum(recent[-5:]) >= 3
+                if started:
+                    capturing, frames, silence = True, list(pre), 0
+                    engaged = self._engaged()
+                    if speaking:
+                        self.speaker.stop()
+                        self.send("barge_in", during="speaking")
+                    if self.busy.is_set() and not self.confirms:
+                        self.cancel.set()  # talking over a request in progress drops it
+                        self.send("barge_in", during="thinking")
+                    if engaged:
+                        self.set_state("listening")
+                continue
+            frames.append(blk)
+            silence = 0 if speech else silence + 1
+            if silence * 30 >= 600 or len(frames) * 30 >= 15000:
+                capturing = False
+                pre.clear()
+                votes.clear()
+                self._handle_utterance(np.concatenate(frames), engaged, strip_wake_word)
+
+    def _handle_utterance(self, audio, engaged: bool, strip_wake_word) -> None:
+        if len(audio) < 16000 * 0.35:  # under 350 ms: a cough or a click
+            if self.state == "listening" and not self.busy.is_set():
+                self.set_state("idle")
+            return
+        self.set_state("transcribing") if engaged else None
+        text, _ = self.asr.transcribe(audio)
+        if not text:
+            if engaged and not self.busy.is_set():
+                self.set_state("idle")
+            return
+        if self.confirms:  # answering an approval out loud
+            cid = next(iter(self.confirms))
+            self.send("heard", text=text)
+            if YES.search(text) and not NO.search(text):
+                self.answer_confirm(cid, True)
+            elif NO.search(text):
+                self.answer_confirm(cid, False)
+            return
+        request = text if engaged else strip_wake_word(text, self.cfg.wake_words)
+        if request is None:
+            return  # not meant for ONYX
+        self.listen_now.clear()
+        self.follow_up_until = 0.0
+        if request == "":  # just "Onyx": open up and listen for the request
+            self.send("wake")
+            self.listen_now.set()
+            self.follow_up_until = time.time() + 6
+            self.set_state("listening")
+            chime()
+            return
+        if not engaged:
+            self.send("wake")
+        self.send("heard", text=request)
+        self.requests.put((request, "voice"))
 
     def _listen_for_command(self) -> None:
         self.set_state("listening")

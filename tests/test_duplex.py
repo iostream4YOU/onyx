@@ -1,0 +1,137 @@
+"""Full-duplex voice: the app audio bridge, cancellation, and the conversation loop end to end."""
+
+import base64
+import io
+import json
+import threading
+import time
+
+import numpy as np
+import pytest
+
+from onyx.agent.loop import Agent
+from onyx.llm.fake import ScriptedLLM
+from onyx.server import Server
+from onyx.tools import load_all
+from onyx.voice.bridge import BLOCK, AppAudio
+
+
+def b64(pcm_float):
+    return base64.b64encode((np.clip(pcm_float, -1, 1) * 32767).astype(np.int16).tobytes()).decode()
+
+
+def test_bridge_rechunks_mic_audio_into_30ms_blocks():
+    a = AppAudio(lambda *a, **k: None)
+    a.feed_mic(b64(np.zeros(700)))
+    a.feed_mic(b64(np.zeros(300)))
+    blocks = [a.read(0.01) for _ in range(3)]
+    assert [len(b) for b in blocks if b is not None] == [BLOCK, BLOCK]  # 1000 samples -> 2 blocks + 40 carried
+
+
+def test_bridge_playback_waits_for_the_app_and_stops_on_barge_in():
+    sent = []
+    a = AppAudio(lambda kind, **d: sent.append((kind, d)))
+
+    def app():  # pretend to be the Swift app acknowledging each chunk
+        done = 0
+        while done < 4:
+            ids = [d["id"] for k, d in sent if k == "play"]
+            for i in ids[done:]:
+                a.on_played(i)
+                done += 1
+            time.sleep(0.005)
+
+    threading.Thread(target=app, daemon=True).start()
+    a.play(np.zeros(24000), 24000, lambda: False)  # 1 s -> four 0.25 s chunks
+    assert [k for k, _ in sent].count("play") == 4
+
+    sent.clear()
+    stop = threading.Event()
+    threading.Timer(0.05, stop.set).start()
+    t = time.perf_counter()
+    a.play(np.zeros(24000 * 5), 24000, stop.is_set)  # never acknowledged; cancelled instead
+    assert time.perf_counter() - t < 0.5 and sent[-1][0] == "stop_audio"
+
+
+def test_talking_over_a_request_cancels_it():
+    cancel = threading.Event()
+
+    def slow_reply(messages):
+        cancel.set()  # the user starts talking while the model is generating
+        return "This is a long answer that should never be finished."
+
+    r = Agent(ScriptedLLM(slow_reply), load_all()).run("tell me a story", cancel=cancel)
+    assert r.cancelled and r.text == ""
+
+
+# ---------------------------------------------------------------- end to end with real speech
+
+
+def _speech(text):
+    try:
+        from onyx.voice.neural_tts import KokoroVoice
+
+        v = KokoroVoice(allow_download=False)
+    except Exception:
+        pytest.skip("neural voice model not downloaded")
+    audio = v.synth(text)
+    idx = np.arange(0, len(audio), 24000 / 16000)  # 24 kHz -> 16 kHz
+    return np.interp(idx, np.arange(len(audio)), audio).astype(np.float32)
+
+
+def _server():
+    try:
+        from onyx.voice.asr import Transcriber
+
+        asr = Transcriber("small.en")
+    except Exception:
+        pytest.skip("speech recognition model not downloaded")
+    buf = io.StringIO()
+    s = Server(buf)
+    s.asr = asr
+    s.audio.ready = True
+    return s, buf
+
+
+def _feed(s, audio, realtime=False):
+    silence = np.zeros(16000, dtype=np.float32)
+    stream = np.concatenate([silence[:4800], audio, silence])
+    for i in range(0, len(stream), 1600):  # 100 ms packets, like the app sends
+        s.audio.feed_mic(b64(stream[i : i + 1600]))
+        if realtime:
+            time.sleep(0.01)
+
+
+def test_wake_word_request_end_to_end():
+    s, buf = _server()
+    t = threading.Thread(target=s._duplex, daemon=True)
+    t.start()
+    _feed(s, _speech("Onyx, what's on my calendar today?"))
+    item = s.requests.get(timeout=30)
+    s.audio.ready = False
+    assert item[1] == "voice" and "calendar" in item[0].lower()
+    events = [json.loads(l)["type"] for l in buf.getvalue().splitlines()]
+    assert "wake" in events and "heard" in events
+
+
+def test_barge_in_stops_onyx_mid_sentence():
+    s, buf = _server()
+
+    class TalkingSpeaker:
+        speaking = True
+        stopped = False
+
+        def stop(self):
+            self.stopped = True
+            self.speaking = False
+
+    s.speaker = TalkingSpeaker()
+    t = threading.Thread(target=s._duplex, daemon=True)
+    t.start()
+    _feed(s, _speech("Wait, stop. Open Spotify instead."), realtime=True)
+    item = s.requests.get(timeout=30)
+    s.audio.ready = False
+    assert s.speaker.stopped
+    assert "spotify" in item[0].lower()  # no wake word needed when interrupting
+    events = [json.loads(l) for l in buf.getvalue().splitlines()]
+    assert any(e["type"] == "barge_in" and e["during"] == "speaking" for e in events)

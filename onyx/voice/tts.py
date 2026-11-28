@@ -190,6 +190,10 @@ class Speaker:
         if self._output is not None:
             self._output(audio, sr, cancelled)
             return
+        self.play_local(audio, sr, cancelled)
+
+    def play_local(self, audio: np.ndarray, sr: int, cancelled) -> None:
+        """Play through the default output device (no echo cancellation)."""
         import sounddevice as sd
 
         if self._stream is None:

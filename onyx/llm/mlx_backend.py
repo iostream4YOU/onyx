@@ -140,31 +140,32 @@ class MLXModel:
         text_parts: list[str] = []
         first = None
         last = None
-        for resp in stream_generate(
-            self.model,
-            self.tokenizer,
-            prompt=suffix,
-            max_tokens=max_tokens or self.max_tokens,
-            sampler=self.sampler,
-            prompt_cache=self.cache,
-        ):
-            if first is None:
-                first = time.perf_counter()
-            out_tokens.append(resp.token)
-            if resp.text:
-                text_parts.append(resp.text)
-                if on_delta:
-                    on_delta(resp.text)
-            last = resp
-
-        # Record exactly which tokens the cache now holds.
-        known = prompt + out_tokens
-        n = self._cache_len()
-        if 0 <= n <= len(known):
-            self.cached_tokens = known[:n]
-        else:
-            self.cache = self._make_cache()
-            self.cached_tokens = []
+        try:
+            for resp in stream_generate(
+                self.model,
+                self.tokenizer,
+                prompt=suffix,
+                max_tokens=max_tokens or self.max_tokens,
+                sampler=self.sampler,
+                prompt_cache=self.cache,
+            ):
+                if first is None:
+                    first = time.perf_counter()
+                out_tokens.append(resp.token)
+                if resp.text:
+                    text_parts.append(resp.text)
+                    if on_delta:
+                        on_delta(resp.text)
+                last = resp
+        finally:
+            # Record exactly which tokens the cache now holds.
+            known = prompt + out_tokens
+            n = self._cache_len()
+            if 0 <= n <= len(known):
+                self.cached_tokens = known[:n]
+            else:
+                self.cache = self._make_cache()
+                self.cached_tokens = []
 
         end = time.perf_counter()
         stats.ttft_ms = ((first or end) - t0) * 1000

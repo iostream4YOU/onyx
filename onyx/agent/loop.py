@@ -112,6 +112,7 @@ class TurnResult:
     total_ms: float = 0.0
     tainted: bool = False
     regrounded: bool = False  # the grounding check sent an ungrounded reply back once
+    cancelled: bool = False  # the user interrupted; nothing was answered
 
     def trace(self) -> dict:
         return {
@@ -132,6 +133,10 @@ def describe_call(name: str, args: dict) -> str:
         return f"{name}()"
     inner = ", ".join(f"{k}={json.dumps(v, ensure_ascii=False)[:80]}" for k, v in args.items())
     return f"{name}({inner})"
+
+
+class Cancelled(Exception):
+    """Raised inside generation when the user interrupts (barge-in)."""
 
 
 class Agent:
@@ -198,6 +203,7 @@ class Agent:
         request: str,
         on_text: Callable[[str], None] | None = None,
         on_event: EventFn | None = None,
+        cancel: Any = None,
     ) -> TurnResult:
         t0 = time.perf_counter()
         emit = on_event or (lambda kind, data: None)
@@ -225,12 +231,22 @@ class Agent:
         final = ""
         for step in range(self.max_steps):
             result.steps = step + 1
+            if cancel is not None and cancel.is_set():
+                result.cancelled = True
+                break
             stream = VisibleTextStream(on_text) if on_text else None
-            raw, stats = self.llm.generate(
-                self.system_messages() + history + turn,
-                self._schemas,
-                on_delta=stream.feed if stream else None,
-            )
+
+            def on_delta(d: str, stream=stream) -> None:
+                if cancel is not None and cancel.is_set():
+                    raise Cancelled()
+                if stream:
+                    stream.feed(d)
+
+            try:
+                raw, stats = self.llm.generate(self.system_messages() + history + turn, self._schemas, on_delta=on_delta)
+            except Cancelled:
+                result.cancelled = True
+                break
             if stream:
                 stream.flush()
                 result.streamed = result.streamed or stream.emitted
@@ -277,8 +293,10 @@ class Agent:
         else:
             final = "I ran out of steps before finishing. Can you break that into smaller requests?"
 
-        result.text = final
+        result.text = "" if result.cancelled else final
         result.total_ms = (time.perf_counter() - t0) * 1000
+        if result.cancelled:  # the user moved on; don't keep the abandoned turn
+            return result
         self._commit(turn, carries_untrusted=any(
             m["role"] == "tool" and m["content"].startswith("<untrusted") for m in turn
         ))
