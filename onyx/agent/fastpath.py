@@ -77,8 +77,17 @@ _POLITE = re.compile(
 _TRAIL = re.compile(r"[\s,]*(?:\bplease\b|\bfor me\b|\bright now\b|\bnow\b|\bthanks?\b|\bthank you\b|\bok(?:ay)?\b)?[\s.!?]*$", re.I)
 
 
+# Words speech recognition gets wrong in commands ("U2" for YouTube was heard in real use).
+_HEARD = [(re.compile(r"\b(?:u2|u-2|you tube|u tube|utube|youtub|you-tube)\b", re.I), "YouTube"),
+          (re.compile(r"\b(?:breve|brav)\s+browser\b", re.I), "Brave Browser"),
+          (re.compile(r"\bg mail\b", re.I), "Gmail")]
+_DEFAULT_BROWSER = re.compile(r"\s+(?:on|in|using|with)\s+(?:the\s+|my\s+|a\s+)?(?:web\s+)?(?:default\s+)?browser$", re.I)
+
+
 def normalize(text: str) -> str:
     t = " ".join(text.replace("’", "'").split()).strip(" .!?,")
+    for pat, rep in _HEARD:
+        t = pat.sub(rep, t)
     for _ in range(4):
         before = t
         t = _LEAD.sub("", t)
@@ -200,6 +209,14 @@ def _music_clause(t: str) -> Step | None:
 def _search_clause(t: str) -> Step | None:
     from onyx.tools.web import SITE_NAMES, SITE_SEARCH, site_search_url
 
+    t = _DEFAULT_BROWSER.sub("", t)
+    # The site can come first: "search on YouTube the new trailer", "on YouTube, search the new trailer".
+    front = (re.fullmatch(r"(?:search|look up|search up|look)\s+(?:on|in)\s+(?:the\s+)?([\w .]+?)\s+(?:for\s+)?(.+)", t, re.I)
+             or re.fullmatch(r"(?:on|in)\s+(?:the\s+)?([\w .]+?),?\s+(?:search|look up|search up|find)\s+(?:for\s+|up\s+)?(.+)", t, re.I))
+    if front:
+        site = front.group(1).lower().strip()
+        if site in SITE_SEARCH or _browser_name(site):
+            t = f"search {front.group(2)} on {site}"
     m = re.fullmatch(r"(?:search|google|look up|search up|search for|look for|do a search for|find me)\s+(?:up\s+|for\s+)?(.+)", t, re.I)
     if not m:
         m2 = re.fullmatch(r"(?:youtube|play|watch)\s+(.+?)\s+(?:on|in)\s+youtube", t, re.I)
@@ -260,9 +277,12 @@ def _first_result_clause(t: str) -> Step | None:
             raise NotHandled()
         app, url = tab
         u = urllib.parse.urlparse(url)
-        q = urllib.parse.parse_qs(u.query).get("search_query", [""])[0]
-        if "youtube.com" not in u.netloc or not q:
-            raise NotHandled()  # not a YouTube results page: let the model look at the screen
+        params = urllib.parse.parse_qs(u.query)
+        q = params.get("search_query", [""])[0] if "youtube.com" in u.netloc else ""
+        if not q and re.search(r"(?:^|\.)(?:google\.[a-z.]+|search\.brave\.com|bing\.com|duckduckgo\.com)$", u.netloc):
+            q = params.get("q", [""])[0]  # a web search is open: "the first video" means YouTube's, for that query
+        if not q:
+            raise NotHandled()  # no search on screen: let the model look at the screen
         urls = youtube_results(q, limit=index + 1)
         if len(urls) <= index:
             raise RuntimeError("I couldn't find that video on the page.")
@@ -279,6 +299,8 @@ def _open_clause(t: str) -> Step | None:
     if not m:
         return None
     x, via = m.group(1).strip().strip("\"'"), (m.group(2) or "").strip()
+    if re.fullmatch(r"(?:the\s+|my\s+|a\s+)?(?:web\s+)?(?:default\s+)?browser", via, re.I):
+        via = ""  # "on browser", "in my browser": the default browser
     browser = _browser_name(via) if via else None
     if via and not browser:
         # "open notes in a new window" etc.: not something we parse confidently

@@ -25,17 +25,41 @@ final class AudioIO {
     private var tapCalls = 0
     private(set) var running = false
     private(set) var echoCancelling = false
+    /// Whether the last start() found the engine already running (so nothing new started).
+    private(set) var lastStartReused = false
+    /// Every engine operation runs on this queue, in order: starting the engine can take a while
+    /// (seconds the very first time in a process), and that must never block the UI thread.
+    private let q = DispatchQueue(label: "onyx.audio", qos: .userInteractive)
+
+    /// Do the audio system's one-time setup (about 4 s on first use in a process) at launch,
+    /// without turning the microphone on, so the first press of a talk key captures your first word.
+    func prewarm() {
+        q.async { [self] in
+            guard !running, AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else { return }
+            let t0 = Date()
+            _ = engine.inputNode.outputFormat(forBus: 0)
+            _ = engine.outputNode.outputFormat(forBus: 0)
+            Log.write(String(format: "audio: prewarmed in %.2f s (mic still off)", Date().timeIntervalSince(t0)))
+        }
+    }
 
     /// Asks for the microphone if needed, then starts. Calls back on the main queue.
     /// `echoCancel: false` starts a plain mic in ~0.1 s (used while a talk key is held, when ONYX is
     /// silent anyway); with echo cancellation the first start can take a retry.
     func start(echoCancel: Bool = true, completion: @escaping (Bool) -> Void) {
+        let run = { [self] in
+            q.async { [self] in
+                let reused = running
+                let ok = startEngine(echoCancel: echoCancel)
+                DispatchQueue.main.async { self.lastStartReused = reused; completion(ok) }
+            }
+        }
         switch AVCaptureDevice.authorizationStatus(for: .audio) {
         case .authorized:
-            completion(startEngine(echoCancel: echoCancel))
+            run()
         case .notDetermined:
             AVCaptureDevice.requestAccess(for: .audio) { granted in
-                DispatchQueue.main.async { completion(granted && self.startEngine(echoCancel: echoCancel)) }
+                if granted { run() } else { DispatchQueue.main.async { completion(false) } }
             }
         default:
             Log.write("audio: microphone access denied")
@@ -162,6 +186,10 @@ final class AudioIO {
 
     /// Queue a chunk of speech (int16 mono). `onPlayed(id)` fires once it has actually been heard.
     func play(id: Int, sampleRate: Double, pcm: Data) {
+        q.async { [self] in schedule(id: id, sampleRate: sampleRate, pcm: pcm) }
+    }
+
+    private func schedule(id: Int, sampleRate: Double, pcm: Data) {
         guard running else { onPlayed?(id); return }
         let frames = pcm.count / 2
         guard frames > 0, let buf = AVAudioPCMBuffer(pcmFormat: playFormat, frameCapacity: AVAudioFrameCount(frames)) else {
@@ -177,23 +205,30 @@ final class AudioIO {
         player.scheduleBuffer(buf, completionCallbackType: .dataPlayedBack) { [weak self] _ in
             self?.onPlayed?(id)
         }
-        if !player.isPlaying { player.play() }
+        if !player.isPlaying && player.engine != nil && engine.isRunning { player.play() }
     }
 
     /// Barge-in: silence immediately and drop everything queued.
     func stopPlayback() {
-        player.stop()
-        player.play()
+        q.async { [self] in
+            // AVAudioPlayerNode raises an Objective-C exception (which aborts the app) if it's told to
+            // play while it isn't attached to a running engine, e.g. a talk key pressed with the mic off.
+            guard running, player.engine != nil, engine.isRunning else { return }
+            player.stop()
+            player.play()
+        }
     }
 
     /// Release the microphone completely (the orange indicator goes away).
     func stop() {
-        guard running else { return }
-        teardown()
-        running = false
-        echoCancelling = false
-        resamplePos = 0
-        forwarded = 0
-        Log.write("audio: stopped (microphone released)")
+        q.async { [self] in
+            guard running else { return }
+            teardown()
+            running = false
+            echoCancelling = false
+            resamplePos = 0
+            forwarded = 0
+            Log.write("audio: stopped (microphone released)")
+        }
     }
 }

@@ -6,9 +6,12 @@ import ApplicationServices
 ///   hold right ⌥   dictate: what you say is cleaned up and typed into the app you're in
 ///   tap right ⌘    open ONYX's panel
 /// A key pressed together with another key (right-⌘ C, right-⌥ E) is left alone: that's a shortcut.
-/// macOS only delivers keys to other apps' monitors if ONYX is allowed under Accessibility.
+///
+/// Keys are read with a listen-only Quartz event tap (it can't change or block anything you type,
+/// and only modifier keys are inspected). macOS requires Accessibility and Input Monitoring for it.
 final class HotKeys {
     private weak var model: OnyxModel?
+    private var tap: CFMachPort?
     private var monitors: [Any] = []
     private var mode: String?
     private var downAt = Date()
@@ -16,36 +19,77 @@ final class HotKeys {
 
     private static let rightCommand: UInt16 = 54
     private static let rightOption: UInt16 = 61
-    private static let rightCommandMask: UInt = 0x10  // NX_DEVICERCMDKEYMASK
-    private static let rightOptionMask: UInt = 0x40   // NX_DEVICERALTKEYMASK
+    private static let rightCommandMask: UInt64 = 0x10  // NX_DEVICERCMDKEYMASK
+    private static let rightOptionMask: UInt64 = 0x40   // NX_DEVICERALTKEYMASK
 
     init(model: OnyxModel) {
         self.model = model
-        let flags: (NSEvent) -> Void = { [weak self] e in self?.flagsChanged(e) }
+        let trusted = AXIsProcessTrusted()
+        let listen = CGPreflightListenEventAccess()
+        if !listen { _ = CGRequestListenEventAccess() }  // macOS shows its own prompt; the user decides
+        let tapped = installTap()
+        if !tapped { installMonitors() }
+        Log.write("hotkeys: accessibility \(trusted), input monitoring \(listen), \(tapped ? "event tap" : "AppKit monitors (no event tap)")")
+        if !trusted || !listen {
+            DispatchQueue.main.async {
+                model.footnote = "Hold-to-talk keys need ONYX allowed in Privacy & Security > Accessibility and Input Monitoring"
+            }
+        }
+    }
+
+    // MARK: event sources
+
+    private func installTap() -> Bool {
+        let mask = (1 << CGEventType.flagsChanged.rawValue) | (1 << CGEventType.keyDown.rawValue)
+        let callback: CGEventTapCallBack = { _, type, event, info in
+            guard let info else { return Unmanaged.passUnretained(event) }
+            let me = Unmanaged<HotKeys>.fromOpaque(info).takeUnretainedValue()
+            switch type {
+            case .tapDisabledByTimeout, .tapDisabledByUserInput:
+                if let tap = me.tap { CGEvent.tapEnable(tap: tap, enable: true) }
+            case .keyDown:
+                DispatchQueue.main.async { me.otherKey() }
+            case .flagsChanged:
+                let key = UInt16(event.getIntegerValueField(.keyboardEventKeycode))
+                let raw = event.flags.rawValue
+                DispatchQueue.main.async { me.flagsChanged(key: key, raw: raw) }
+            default:
+                break
+            }
+            return Unmanaged.passUnretained(event)
+        }
+        guard let tap = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .headInsertEventTap, options: .listenOnly,
+                                          eventsOfInterest: CGEventMask(mask), callback: callback,
+                                          userInfo: Unmanaged.passUnretained(self).toOpaque()) else { return false }
+        let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
+        CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
+        CGEvent.tapEnable(tap: tap, enable: true)
+        self.tap = tap
+        return true
+    }
+
+    private func installMonitors() {
+        let flags: (NSEvent) -> Void = { [weak self] e in
+            self?.flagsChanged(key: e.keyCode, raw: UInt64(e.modifierFlags.rawValue))
+        }
         let key: (NSEvent) -> Void = { [weak self] _ in self?.otherKey() }
         if let m = NSEvent.addGlobalMonitorForEvents(matching: .flagsChanged, handler: flags) { monitors.append(m) }
         if let m = NSEvent.addLocalMonitorForEvents(matching: .flagsChanged, handler: { e in flags(e); return e }) { monitors.append(m) }
         if let m = NSEvent.addGlobalMonitorForEvents(matching: .keyDown, handler: key) { monitors.append(m) }
         if let m = NSEvent.addLocalMonitorForEvents(matching: .keyDown, handler: { e in key(e); return e }) { monitors.append(m) }
-        let trusted = AXIsProcessTrusted()
-        Log.write("hotkeys: accessibility trusted = \(trusted)")
-        if !trusted {
-            DispatchQueue.main.async {
-                model.footnote = "Hold-to-talk keys need ONYX allowed in Privacy & Security > Accessibility"
-            }
-        }
     }
 
-    private func flagsChanged(_ e: NSEvent) {
-        let raw = e.modifierFlags.rawValue
-        let others = e.modifierFlags.intersection(.deviceIndependentFlagsMask).subtracting([.command, .option, .capsLock, .function, .numericPad])
-        switch e.keyCode {
+    // MARK: logic
+
+    private func flagsChanged(key: UInt16, raw: UInt64) {
+        let shift: UInt64 = 0x20000, control: UInt64 = 0x40000, option: UInt64 = 0x80000, command: UInt64 = 0x100000
+        switch key {
         case Self.rightCommand:
             let down = raw & Self.rightCommandMask != 0
-            down ? press("command", clean: others.isEmpty && !e.modifierFlags.contains(.option)) : release("command")
+            down ? press("command", clean: raw & (shift | control | option) == 0) : release("command")
         case Self.rightOption:
             let down = raw & Self.rightOptionMask != 0
-            down ? press("dictate", clean: others.isEmpty && !e.modifierFlags.contains(.command)) : release("dictate")
+            down ? press("dictate", clean: raw & (shift | control | command) == 0) : release("dictate")
         default:
             if mode != nil { otherKey() }  // another modifier joined in: it's a shortcut
         }
@@ -57,6 +101,7 @@ final class HotKeys {
         mode = m
         chord = false
         downAt = Date()
+        Log.write("hotkeys: \(m) key down")
         model?.pttDown(m)
     }
 
@@ -64,11 +109,12 @@ final class HotKeys {
         guard mode == m else { return }
         mode = nil
         let held = Date().timeIntervalSince(downAt)
+        Log.write(String(format: "hotkeys: %@ key up after %.2f s%@", m, held, chord ? " (shortcut)" : ""))
         if chord {
             model?.pttUp(cancel: true)
         } else if held < 0.3 {
             model?.pttUp(cancel: true)
-            if m == "command" { Log.write("hotkeys: right-command tap"); model?.toggle() }  // a tap opens the panel
+            if m == "command" { model?.toggle() }  // a tap opens the panel
         } else {
             model?.pttUp(cancel: false)
         }

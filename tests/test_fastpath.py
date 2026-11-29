@@ -139,3 +139,28 @@ def test_parsing_is_fast():
     for _ in range(200):
         fastpath.parse("open brave and search up avengers doomsday trailer in youtube")
     assert (time.perf_counter() - t) / 200 < 0.005  # well under 5 ms each
+
+
+@pytest.mark.parametrize("text,expected", [
+    # Phrasings heard in real use
+    ("Open Breve Browser and search on YouTube the new Avengers Doomsday trailer.",
+     [("open_url", {"url": "https://www.youtube.com/results?search_query=the+new+Avengers+Doomsday+trailer", "browser": "Brave Browser"})]),
+    ("On YouTube, search the new Avengers Doomsday trailer.",
+     [("open_url", {"url": "https://www.youtube.com/results?search_query=the+new+Avengers+Doomsday+trailer"})]),
+    ("search the new avengers trailer on U2", [("open_url", {"url": "https://www.youtube.com/results?search_query=the+new+avengers+trailer"})]),
+    ("Open YouTube on Browser.", [("open_url", {"url": "youtube"})]),
+    ("on brave, search ramen near me", [("search_web", {"query": "ramen near me", "browser": "Brave Browser"})]),
+])
+def test_real_world_phrasings(text, expected):
+    assert steps(text, voice=True) == expected
+
+
+def test_first_video_from_a_web_search_uses_that_query_on_youtube(monkeypatch):
+    nav, asked = [], []
+    monkeypatch.setattr("onyx.tools.web.front_tab",
+                        lambda: ("Brave Browser", "https://search.brave.com/search?q=avengers+doomsday+trailer&source=web"))
+    monkeypatch.setattr("onyx.tools.web.youtube_results",
+                        lambda q, limit=5: asked.append(q) or [f"https://www.youtube.com/watch?v=v{i}" for i in range(limit)])
+    monkeypatch.setattr("onyx.tools.web.navigate_tab", lambda app, url: nav.append((app, url)))
+    Agent(ScriptedLLM(["unused"]), load_all()).run_plan("play the first video", fastpath.parse("play the first video"))
+    assert asked == ["avengers doomsday trailer"] and nav == [("Brave Browser", "https://www.youtube.com/watch?v=v0")]

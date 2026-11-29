@@ -290,6 +290,10 @@ final class OnyxModel: ObservableObject {
         case "clear":
             confirm = nil
             steps = []
+        case "ptt":  // exercise the real talk-key path (mic on for 1.5 s), then cancel so nothing is sent
+            pttDown("command")
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in self?.pttUp(cancel: true) }
+            steps = []
         case "error":
             steps = [(0, ["type": "answer", "text": "Neither Spotify nor Music is running. Open one first.", "ms": 30, "fast": true, "ok": false])]
         case "dictate":
@@ -322,10 +326,9 @@ final class OnyxModel: ObservableObject {
                 guard let self, self.pttMode == mode else { return }
                 self.backend?.send(["type": mode == "dictate" ? "dictate_start" : "ptt_start"])
             }
-            if self.audio.running { begin() } else {
-                self.startAudio(echoCancel: false) { [weak self] ok in
-                    if ok { begin() } else { self?.pttMode = nil; self?.refresh() }
-                }
+            // Starts the mic if needed (a running one, echo-cancelled or not, is reused).
+            self.startAudio(echoCancel: false) { [weak self] ok in
+                if ok { begin() } else { self?.pttMode = nil; self?.refresh() }
             }
         }
         pttStartWork = w
@@ -637,7 +640,8 @@ final class OnyxModel: ObservableObject {
     }
 
     private func startAudio(echoCancel: Bool = true, then done: ((Bool) -> Void)? = nil) {
-        guard !audio.running else { done?(true); return }
+        // No early "already running" check here: engine operations are queued in order inside AudioIO,
+        // so a stop that's still pending is honoured, and start() reports success at once if it's running.
         audio.onMic = { [weak self] data in
             self?.backend?.send(["type": "mic", "pcm": data.base64EncodedString()])
         }
@@ -667,6 +671,10 @@ final class OnyxModel: ObservableObject {
         }
         audio.start(echoCancel: echoCancel) { [weak self] ok in
             guard let self else { return }
+            if ok && self.audio.lastStartReused {
+                done?(true)  // reused the running engine; the backend already knows
+                return
+            }
             if ok {
                 self.backend?.send(["type": "audio_ready", "aec": self.audio.echoCancelling])
             } else {

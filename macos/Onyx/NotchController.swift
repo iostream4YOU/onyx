@@ -109,6 +109,7 @@ final class NotchController {
 
         hotKeys = HotKeys(model: model)
         model.nowPlaying = NowPlaying(model: model)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2) { model.audio.prewarm() }
 
         NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in
             guard let self else { return }
