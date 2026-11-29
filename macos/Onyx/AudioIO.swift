@@ -27,13 +27,15 @@ final class AudioIO {
     private(set) var echoCancelling = false
 
     /// Asks for the microphone if needed, then starts. Calls back on the main queue.
-    func start(completion: @escaping (Bool) -> Void) {
+    /// `echoCancel: false` starts a plain mic in ~0.1 s (used while a talk key is held, when ONYX is
+    /// silent anyway); with echo cancellation the first start can take a retry.
+    func start(echoCancel: Bool = true, completion: @escaping (Bool) -> Void) {
         switch AVCaptureDevice.authorizationStatus(for: .audio) {
         case .authorized:
-            completion(startEngine())
+            completion(startEngine(echoCancel: echoCancel))
         case .notDetermined:
             AVCaptureDevice.requestAccess(for: .audio) { granted in
-                DispatchQueue.main.async { completion(granted && self.startEngine()) }
+                DispatchQueue.main.async { completion(granted && self.startEngine(echoCancel: echoCancel)) }
             }
         default:
             Log.write("audio: microphone access denied")
@@ -41,8 +43,13 @@ final class AudioIO {
         }
     }
 
-    private func startEngine() -> Bool {
+    private func startEngine(echoCancel: Bool = true) -> Bool {
         guard !running else { return true }
+        if !echoCancel {
+            if attempt(aec: false, ducking: false) { return true }
+            teardown()
+            return false
+        }
         // Voice processing can fail to initialise (Core Audio -10875) depending on the audio devices.
         // Try the best configuration first and fall back step by step, logging what worked.
         // On this M2 the first voice-processing start on a fresh engine fails with -10875 and a retry

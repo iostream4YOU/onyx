@@ -15,6 +15,19 @@ reads and writes your calendar and reminders, controls music, reads web pages, t
 OK), and can see and click inside any app through the macOS Accessibility tree. The language model,
 speech recognition and a natural neural voice all run locally. Nothing you say leaves the machine.
 
+**It feels instant.** Everyday commands ("open Brave and search the Avengers trailer on YouTube", "volume 30",
+"next song", "set a timer for 10 minutes", "play lo-fi on YouTube", "remind me tomorrow at 9 to pay rent") never
+wait for the language model: a small grammar parses the whole request into tool calls in **under a millisecond**,
+they run through the same safety pipeline, and the answer is on screen **~50 ms** after you finish. Anything it
+doesn't fully understand goes to the model as before. Your words appear in the notch *while you speak* (live
+captions from NVIDIA Parakeet, ~55–150 ms per update on the CPU).
+
+**Hold a key, talk.** Hold **right ⌘** anywhere, say what you want, let go: it's sent the moment you release,
+with no pause detection to wait for. Hold **right ⌥** to dictate into whatever app you're in: filler words are
+dropped, spoken corrections applied ("at 5, actually make that 6" → "at 6"; "to Sam, no wait, to Priya"
+→ "to Priya"), and "comma", "new line" or "bullet point milk" become punctuation and lists. Password fields
+are never typed into. A tap of right ⌘ opens the panel; right-⌘ shortcuts like ⌘C are left alone.
+
 **It does whole tasks.** "Search the best ramen in Tokyo on Brave" opens Brave and searches. "Open Notes and type…"
 writes a real note with exactly your words. "Open TextEdit and type…" brings the app forward, checks it really is in
 front, and only then types, so text never lands in the wrong window. "Search what I selected" uses your highlighted text.
@@ -47,11 +60,13 @@ belongs to, so "what's on my screen?", "what does this error mean?" or "what did
 are answered from an always-current view. A 15-minute timeline of what changed also makes "what was that
 npm error a minute ago?" work. Password managers are cut out of the stream itself.
 
-**It lives in the notch.** ONYX is invisible until you need it: a black shape that matches the MacBook
-notch exactly. Hover and the notch swells slightly; click it, or just say **"Onyx, …"**, and it grows out of
-the notch into a panel. You can type or talk, watch which tools it runs, and approve anything risky. Then it
-tucks itself away again. While it works with the panel closed, small "wings" grow out either side of the
-notch, Dynamic-Island style.
+**It lives in the notch, and grows only as much as it needs.** ONYX is invisible until you need it: a black
+shape that matches the MacBook notch exactly. One shape springs between states: a caption row while you talk
+(settled words in white, new ones lighter until they settle), a status line with a moving glint while it works,
+a soft rotating glow while the model thinks, a result card with a bright comet that runs once around the edge
+when something's done (a shake when it isn't), approvals with Allow/Deny right in the notch, a countdown in
+the wings for timers, and the album art of what Apple Music or Spotify is playing, which opens into a card tinted
+with the cover's colours when you hover. Click it for the full panel: chat, tools, files, settings.
 
 <p align="center"><img src="docs/notch-ready.png" width="60%" alt="ONYX open in the notch"></p>
 
@@ -82,9 +97,11 @@ It's built to be trusted, not just to demo well:
 | Cold start (prompt + 57 tool schemas) | **27.6 s → 1.1 s** with the on-disk KV cache |
 | Prompt tokens reused from cache per turn | ~98% (e.g. 4,372 of 4,430) |
 | Neural voice (Kokoro-82M, CPU) | ~4x faster than real time; speech starts ~0.6 s after the first sentence |
-| Speech to text | Whisper small.en on the Metal GPU: 0.8 s for a 6 s sentence (1.8x faster than CPU) |
+| Instant commands (no model) | parse < 1 ms; request to answer **~50 ms** (e.g. "what time is it" 47 ms, a YouTube search in Brave 41 ms in-engine) |
+| Speech to text | **Parakeet TDT 0.6B v3** (int8, CPU): 53 ms for 1.5 s of speech, 152 ms for 7 s. Whisper small.en on the GPU: 637–764 ms for the same clips |
+| Model after idle on 8 GB | macOS compresses the idle model (2.9 of 3.9 GB measured): first token **17–25 s** cold → **1.6 s** with warm-up on intent |
 | Self-learning training | prefix-cached LoRA, peak **4.4 GB** with the full 6,197-token tool context |
-| Unit tests | 95 (incl. real-speech barge-in, scanned-PDF OCR, teach-mode replay, the eval gate) |
+| Unit tests | 146 (incl. real-speech barge-in, hold-to-talk with live captions, dictation cleanup, scanned-PDF OCR, teach-mode replay, the eval gate) |
 
 Latency varies between runs with memory pressure. On 8 GB, swap use from other apps moved the median first
 token between about 220 and 370 ms.
@@ -197,6 +214,11 @@ Things to try:
 |---|---|
 | A 4B model must re-read ~4,300 tokens of instructions and tool schemas every request: seconds of prefill on an 8 GB M2 | **KV-cache reuse across turns.** The backend keeps one cache, finds the longest prefix it already processed, trims the rest and only prefills new tokens. The system prompt is kept byte-for-byte static, and the time, front app and memories go into the user message, so the cache prefix never changes. |
 | Cold start would still pay that prefill once per launch | The prefix KV cache is **saved to disk**, keyed by a hash of the model and exact tokens, and loaded on launch. A two-token warm-up decode compiles Metal kernels before the first real request. |
+| A 4B model takes seconds for "volume 30" | **Instant commands.** A conservative grammar (`agent/fastpath.py`) handles open/quit apps and sites, searches on a named site or browser, volume, dark mode, timers, music, reminders, "play X on YouTube" and "play the first video". Compound requests are split at "and/then" only where *every* part parses ("open Brave and search X on YouTube" becomes one step: the YouTube search opened in Brave). Steps run through the agent's own pipeline (policy, approval, journal, undo) and are written to the conversation history, so the model understands a follow-up. A query that hides a second instruction or points at the screen ("search for that error") goes to the model. |
+| Whisper on the GPU takes ~0.7 s per pass: too slow to caption speech live | **Parakeet TDT 0.6B v3** through ONNX Runtime on the CPU (the Core ML provider was ~4x slower here: it split the graph into 300+ partitions). 5x faster than Whisper on the GPU for the same clips, so the utterance in progress is re-transcribed every 0.3 s and shown as you speak; a stale caption is dropped by utterance id. The wake word is spotted in those captions, so the notch opens while you're still talking. Whisper stays as the fallback. |
+| On an 8 GB Mac the idle model is compressed by macOS and the next answer starts 20 s late | **Warm-up on intent.** The moment you press the talk key, click the mic, open the panel or say the wake word, one token runs through the cached prompt in the background (under the same lock as generation), touching every weight and the whole KV cache while you're still speaking or typing. The voice model is never loaded while the LLM generates, so they don't fight over memory. |
+| Notch apps stutter when the window resizes mid-animation | **The window never changes size.** It's as big as the largest state and fully transparent; only the SwiftUI shape springs (a livelier spring growing, a damped one shrinking). The panel ignores the mouse except while the pointer is over the island, tracked with global and local mouse monitors, so clicks pass straight through everywhere else. Animation timelines pause when their view is hidden. |
+| Music info usually means polling AppleScript | Apple Music and Spotify post a **distributed notification** on every play, pause and track change, so the notch updates instantly with no polling; AppleScript is used once per track for the cover art. The card's tint is the cover's most colourful sample (an average turns grey). |
 | Voice feels slow if speech waits for the whole reply | Tokens stream through a filter that hides tool-call markup, then a sentence splitter, so the **first sentence is spoken while the rest is still generating**. Enter cuts speech off instantly (barge-in). |
 | A Siri-style UI without a full-screen window, a Dock icon, or blocking clicks | **Native SwiftUI notch app.** A borderless, non-activating panel above the menu bar, sized from the notch's real geometry (`safeAreaInsets`, `auxiliaryTopLeft/RightArea`). Closed, the window is notch-sized and ignores the mouse; a global click monitor opens it. Opening resizes the window *after* the state change (on the next run-loop turn; resizing inside `@Published`'s willSet made SwiftUI lay out the stale state, a real bug I hit). The Python engine runs as a child process speaking JSON lines, so the UI never blocks on the model, and macOS attributes permissions to ONYX itself. |
 | A voice assistant you can't interrupt feels like a walkie-talkie | **Full duplex.** AVAudioEngine with voice processing (AEC) in the Swift app; ONYX's speech plays through the same engine so the canceller can subtract it. The cleaned mic streams to the engine (16 kHz, JSON lines). Silero VAD with a sliding vote (6 of 9 windows while speaking, 3 of 5 otherwise) detects barge-in; speech stops within one 50 ms block and an in-flight generation is cancelled with KV-cache bookkeeping kept exact. Tested end to end with Kokoro-generated speech. |
@@ -221,16 +243,18 @@ Things to try:
 
 ```
 macos/
-  Onyx/        SwiftUI notch app: NotchController (panel, notch geometry, click/hover monitors),
-               NotchView (shape, orb, panel, approval card), Backend (engine process + JSON lines), Model
+  Onyx/        SwiftUI notch app: NotchController (fixed transparent panel, pointer hit-testing),
+               Island (compact states: captions, status, results, approvals, timer, comet ring, glow),
+               NotchView (shape, orb, full panel), HotKeys (hold right ⌘ / right ⌥), NowPlaying (Music/Spotify),
+               AudioIO (echo-cancelled mic, FFT bands), Backend (engine process + JSON lines), Model
   build.sh     swiftc -> build/Onyx.app (ad-hoc signed), make_icon.py draws the icon
 onyx/
   server.py    engine for the notch app: JSON-lines protocol, agent/voice/approval threads
-  agent/       loop.py (agent loop), parse.py (tolerant tool-call parsing + stream filter), prompts.py
+  agent/       loop.py (agent loop), fastpath.py (instant commands), parse.py (tolerant tool-call parsing), prompts.py
   llm/         mlx_backend.py (MLX + KV-cache reuse + disk cache), fake.py (scripted model for tests)
   safety/      policy.py (risk + taint rules), journal.py (audit log + undo)
   tools/       one module per area; @tool turns typed Python functions into schemas
-  voice/       mic.py (endpointing), asr.py (Whisper + wake word), tts.py (pipelined speech), vad.py (Silero), bridge.py (app audio),
+  voice/       asr.py (Parakeet / Whisper + wake word), dictation.py (cleanup + typing), tts.py (pipelined speech), vad.py (Silero), bridge.py (app audio), mic.py,
                neural_tts.py (Kokoro-82M), speech_text.py ("17:00" -> "5 PM")
   documents/   ingest.py (PDF text + OCR, image understanding), store.py (BM25 retrieval)
   teach/       recorder.py (event tap + AX), skills.py (parameterised skills), replay.py
@@ -258,9 +282,9 @@ macOS asks the first time each is needed. `onyx doctor` shows the status of each
 
 - **Microphone**: voice, wake word and barge-in (echo-cancelled through the app)
 - **Input Monitoring + Accessibility**: teach mode (watching your clicks and typing, only while recording)
-- **Accessibility**: `read_screen`, `click_element`, `type_text`, `press_keys`
+- **Accessibility**: the hold-to-talk keys and dictation (ONYX.app), `read_screen`, `click_element`, `type_text`, `press_keys`
 - **Calendars / Reminders**: EventKit tools
-- **Automation**: per app (System Events for dark mode, Messages, Spotify, browsers)
+- **Automation**: per app (System Events for dark mode, Messages, Music/Spotify for controls and cover art, browsers)
 - **Screen Recording**: the live screen view and screenshots (macOS shows its recording indicator while Onyx watches; turn it off with `--no-screen`, `ONYX_SCREEN=0` or "stop looking at my screen")
 
 Grant them to the app you run Onyx from (Terminal, iTerm, VS Code).
@@ -273,9 +297,9 @@ Environment variables: `ONYX_MODEL`, `ONYX_ASR_MODEL`, `ONYX_VOICE`, `ONYX_HOME_
 
 ## Roadmap
 
-- Global push-to-talk hotkey for the notch app; launch at login
-- Dedicated wake-word model and echo cancellation, for full-duplex barge-in
-- Neural TTS (Kokoro via MLX) as an option over the system voice
+- Launch at login; a settings sheet for the hotkeys
+- 8-bit KV cache for the prompt cache (~450 MB less memory) and a fused adapter
+- More notch widgets: a clipboard shelf, quick controls, pinned apps
 - Run the benchmark against real apps inside macOS VMs (Tart) instead of mocks, plus a held-out task set
 - Fuse the self-learned adapter into the weights (no latency cost), and run self-learning automatically overnight while charging
 - Optional small vision-language model for describing images and video on screen (text-only today), memory permitting
@@ -283,3 +307,4 @@ Environment variables: `ONYX_MODEL`, `ONYX_ASR_MODEL`, `ONYX_VOICE`, `ONYX_HOME_
 ## License
 
 MIT. The models keep their own licenses: Qwen3 (Apache-2.0), Kokoro-82M (Apache-2.0), Whisper (MIT).
+Speech recognition uses NVIDIA Parakeet TDT 0.6B v3, licensed under CC-BY-4.0 (int8 ONNX export by istupakov).

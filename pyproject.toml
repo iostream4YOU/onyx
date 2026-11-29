@@ -25,6 +25,7 @@ dependencies = [
     "pyobjc-framework-CoreMedia",
     "pyobjc-framework-libdispatch",
     "kokoro-onnx>=0.4",
+    "onnx-asr[hub]>=0.12",
 ]
 
 [project.optional-dependencies]

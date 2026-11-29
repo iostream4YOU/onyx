@@ -25,7 +25,7 @@ class Config:
     model: str = field(default_factory=lambda: os.environ.get("ONYX_MODEL", DEFAULT_MODEL))
     # LoRA adapter adopted by self-learning (only if it beat the base model on held-out tasks).
     adapter: str = field(default_factory=lambda: os.environ.get("ONYX_ADAPTER") or _setting("adapter", ""))
-    asr_model: str = field(default_factory=lambda: os.environ.get("ONYX_ASR_MODEL", "small.en"))
+    asr_model: str = field(default_factory=lambda: os.environ.get("ONYX_ASR_MODEL", "parakeet"))
     # Kokoro voice id (af_heart, bm_george, ...) or a macOS voice name. Set with `onyx voices --set`.
     voice: str = field(default_factory=lambda: os.environ.get("ONYX_VOICE") or _setting("voice", ""))
     wake_words: list[str] = field(default_factory=lambda: _env_list("ONYX_WAKE_WORDS") or ["onyx", "hey onyx"])

@@ -10,6 +10,7 @@ only pays for the tokens that are actually new (usually under a hundred).
 from __future__ import annotations
 
 import hashlib
+import threading
 import time
 from pathlib import Path
 from typing import Callable
@@ -42,6 +43,30 @@ class MLXModel:
         self.cached_tokens: list[int] = []
         self.last_prefill_from_disk = False
         self.sampler = make_sampler(temp=temperature, top_p=0.8, top_k=20)
+        self._lock = threading.RLock()  # one generation (or warm-up) at a time
+
+    def warm(self) -> float:
+        """Page the model back into memory before it's needed.
+
+        On an 8 GB Mac, macOS compresses an idle model's memory (here 2.9 of 3.9 GB), and the next
+        request first spends ~20 s decompressing it. Running one token through the cached prompt
+        touches every weight and the whole prompt cache, so calling this as soon as the user starts
+        talking or opens the panel hides most of that behind their speaking or typing."""
+        if not self._lock.acquire(blocking=False):
+            return 0.0  # a generation is running: the memory is already being used
+        try:
+            from mlx_lm.models.cache import can_trim_prompt_cache, trim_prompt_cache
+
+            if not self.cached_tokens or not can_trim_prompt_cache(self.cache):
+                return 0.0
+            t0 = time.perf_counter()
+            mx = self._mx
+            logits = self.model(mx.array([self.cached_tokens[-1]])[None], cache=self.cache)
+            mx.eval(logits)
+            trim_prompt_cache(self.cache, 1)
+            return (time.perf_counter() - t0) * 1000
+        finally:
+            self._lock.release()
 
     # ------------------------------------------------------------------ helpers
 
@@ -129,6 +154,10 @@ class MLXModel:
         on_delta: Callable[[str], None] | None = None,
         max_tokens: int | None = None,
     ) -> tuple[str, GenStats]:
+        with self._lock:
+            return self._generate(messages, tools, on_delta, max_tokens)
+
+    def _generate(self, messages, tools, on_delta=None, max_tokens=None) -> tuple[str, GenStats]:
         from mlx_lm import stream_generate
 
         t0 = time.perf_counter()

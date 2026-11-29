@@ -93,9 +93,20 @@ class Server:
         self.app_audio_failed = False
         self.last_voice = 0.0
         self._asr_lock = threading.Lock()
+        self._speaker_lock = threading.Lock()
+        self._last_warm = 0.0
+        self._speaker_loading = threading.Event()
         from onyx import settings
 
         self.learning = bool(settings.get("learning", False))  # keep successful requests to learn from
+        # Hold-to-talk: "command" while the talk key is held, "dictate" while the dictation key is held.
+        self.ptt: str | None = None
+        self.ptt_release = threading.Event()
+        self.ptt_discard = False
+        self._utt = 0  # id of the utterance being captured, so stale live captions are dropped
+        self._wake_utt = -1  # utterance whose live caption already contained the wake word
+        self._partial_busy = False
+        self._transcribe_lock = threading.Lock()
 
     # ------------------------------------------------------------------ output
 
@@ -144,12 +155,26 @@ class Server:
 
     def ensure_speaker(self):
         """Load the neural voice the first time ONYX needs to speak."""
-        if self.speaker is None:
-            from onyx.voice.tts import Speaker
+        with self._speaker_lock:
+            if self.speaker is None:
+                from onyx.voice.tts import Speaker
 
-            sp = Speaker(self.cfg.voice)
-            sp._output = lambda a, sr, c: self.audio.play(a, sr, c) if self.audio.ready else sp.play_local(a, sr, c)
-            self.speaker = sp
+                sp = Speaker(self.cfg.voice)
+                sp._output = lambda a, sr, c: self.audio.play(a, sr, c) if self.audio.ready else sp.play_local(a, sr, c)
+                self.speaker = sp
+        return self.speaker
+
+    def speaker_soon(self, wait: float = 0.0):
+        """The voice if it's loaded (or loads within `wait` seconds); starts loading it in the background
+        otherwise, so a request never waits seconds for the voice before doing anything."""
+        if self.speaker is not None:
+            return self.speaker
+        if not self._speaker_loading.is_set():
+            self._speaker_loading.set()
+            threading.Thread(target=self.ensure_speaker, daemon=True, name="onyx-voice-load").start()
+        deadline = time.time() + wait
+        while self.speaker is None and time.time() < deadline:
+            time.sleep(0.05)
         return self.speaker
 
     def ensure_asr(self):
@@ -167,6 +192,24 @@ class Server:
                 self.mic = Mic()
         self.last_voice = time.time()
         return self.asr
+
+    def prewarm(self, why: str = "") -> None:
+        """The user is about to ask something: page the model back in while they speak or type."""
+        if self.agent is None or self.busy.is_set() or time.time() - self._last_warm < 20:
+            return
+        self._last_warm = time.time()
+        warm = getattr(self.agent.llm, "warm", None)
+        if warm is None:
+            return
+
+        def run() -> None:
+            try:
+                ms = warm()
+                if ms:
+                    print(f"prewarm ({why}): {ms:.0f} ms", file=sys.stderr, flush=True)
+            except Exception:
+                traceback.print_exc()
+        threading.Thread(target=run, daemon=True, name="onyx-prewarm").start()
 
     def _janitor(self) -> None:
         """Unload speech recognition after 5 minutes without voice use, giving the memory back."""
@@ -208,6 +251,7 @@ class Server:
             runtime.attachments().clear() if not name else runtime.attachments().remove(name)
             self.send("attachments", files=[d.summary() for d in runtime.attachments().docs.values()])
         elif t == "listen":
+            self.prewarm("mic")
             if self.speaker:
                 self.speaker.stop()
             self.listen_now.set()
@@ -216,6 +260,25 @@ class Server:
                 self.set_state("listening")
             else:
                 self.send("mic_restart")  # the app's audio isn't flowing: ask it to (re)start, then listen
+        elif t in ("ptt_start", "dictate_start"):
+            # A key is held: capture everything until it's released, no wake word or pause detection.
+            if self.speaker:
+                self.speaker.stop()
+            if t == "ptt_start" and self.busy.is_set() and not self.confirms:
+                self.cancel.set()  # talking over a request in progress replaces it
+            self.ptt = "dictate" if t == "dictate_start" else "command"
+            self.ptt_release.clear()
+            self.ptt_discard = False
+            if self.ptt == "command":
+                self.prewarm("talk key")
+            self.listen_now.set()
+            self.follow_up_until = time.time() + 120
+            self.set_state("dictating" if self.ptt == "dictate" else "listening")
+        elif t in ("ptt_end", "dictate_end"):
+            self.ptt_release.set()
+        elif t == "ptt_cancel":  # the key was part of a shortcut, or only tapped: discard what was captured
+            self.ptt_discard = True
+            self.ptt_release.set()
         elif t == "mic":
             self.audio.feed_mic(cmd.get("pcm", ""))
         elif t == "played":
@@ -233,6 +296,8 @@ class Server:
             self.app_audio_failed = True
         elif t == "panel":
             self.panel_open = bool(cmd.get("open"))
+            if self.panel_open:
+                self.prewarm("panel")
         elif t == "teach_start":
             threading.Thread(target=self.teach_start, daemon=True).start()
         elif t == "teach_stop":
@@ -307,7 +372,12 @@ class Server:
                 self.busy.clear()
                 from onyx.tools import skills_tools
 
-                self.set_state("teaching" if skills_tools.is_recording() else "idle")
+                if skills_tools.is_recording():
+                    self.set_state("teaching")
+                elif self.listen_now.is_set() and self.audio.ready:
+                    self.set_state("listening", "follow-up")
+                else:
+                    self.set_state("idle")
 
     def ingest(self, files: list[str]) -> None:
         """Read attached files before answering; the app shows progress on each file's chip."""
@@ -330,7 +400,9 @@ class Server:
 
         self.source = source
         self.send("request", text=text if text != "__undo__" else "Undo the last action", source=source)
-        sp = self.ensure_speaker() if self.speak else None
+        # Only an already-loaded voice is used up front. Loading it (a few hundred MB) while the model
+        # generates would make the two fight for memory on an 8 GB Mac; it loads after the answer instead.
+        sp = self.speaker if self.speak else None
         if self.speaker:
             self.speaker.stop()
         if text == "__undo__":
@@ -340,23 +412,54 @@ class Server:
                 sp.say(msg)
             return
 
+        started: dict[str, dict] = {}
+
+        def on_event(kind: str, d: dict) -> None:
+            if kind == "tool_start":
+                started[d["name"]] = d["args"]
+                self.send("tool", phase="start", name=d["name"], args=d["args"], risk=d["risk"])
+            elif kind == "tool_end":
+                self.send("tool", phase="end", name=d["name"], ok=d["ok"], ms=round(d["ms"]), decision=d["decision"],
+                          output="" if d["ok"] else d["output"][:200])
+                if d["name"] == "set_timer" and d["ok"]:  # the notch shows the countdown
+                    a = started.get("set_timer", {})
+                    secs = float(a.get("minutes", 0)) * 60
+                    self.send("timer", label=str(a.get("label", "Timer")), seconds=round(secs), ends=time.time() + secs)
+            elif kind == "retract":
+                if sp:
+                    sp.stop()
+                self.send("retract")
+
+        # Instant commands: no model, results in milliseconds.
+        from onyx.agent import fastpath
+
+        plan = fastpath.parse(text, voice=source in ("voice", "ptt")) if os.environ.get("ONYX_FAST", "1") != "0" else None
+        if plan is not None:
+            self.set_state("working", plan.steps[0].say if plan.steps[0].say else "")
+            self.send("plan", steps=[s.say for s in plan.steps], summary=plan.summary)
+            try:
+                result = self.agent.run_plan(text, plan, on_event=on_event)
+            except fastpath.NotHandled:
+                result = None
+            if result is not None:
+                ok = all(c.ok for c in result.calls)
+                self.send("answer", text=result.text, ms=round(result.total_ms), steps=0, ttft=0, fast=True, ok=ok)
+                write_trace(text, result, {"mode": f"notch-{source}-fast"})
+                sp = self.speaker_soon(wait=6) if self.speak else None
+                if sp and result.text:
+                    sp.say(result.text)
+                    if sp.speaking:
+                        self.set_state("speaking")
+                        sp.wait(30)
+                self._follow_up(source)
+                return
+
         self.set_state("thinking")
 
         def on_text(delta: str) -> None:
             self.send("delta", text=delta)
             if sp:
                 sp.feed(delta)
-
-        def on_event(kind: str, d: dict) -> None:
-            if kind == "tool_start":
-                self.send("tool", phase="start", name=d["name"], args=d["args"], risk=d["risk"])
-            elif kind == "tool_end":
-                self.send("tool", phase="end", name=d["name"], ok=d["ok"], ms=round(d["ms"]), decision=d["decision"],
-                          output="" if d["ok"] else d["output"][:200])
-            elif kind == "retract":
-                if sp:
-                    sp.stop()
-                self.send("retract")
 
         result = self.agent.run(text, on_text=on_text, on_event=on_event, cancel=self.cancel)
         if result.cancelled:
@@ -367,8 +470,13 @@ class Server:
                 sp.flush()
             elif result.text:
                 sp.say(result.text)
+        elif self.speak and result.text:  # the voice finished loading while the model worked
+            sp = self.speaker_soon(wait=6)
+            if sp:
+                sp.say(result.text)
         self.send("answer", text=result.text, ms=round(result.total_ms), steps=result.steps,
-                  ttft=round(result.llm[0].ttft_ms) if result.llm else 0)
+                  ttft=round(result.llm[0].ttft_ms) if result.llm else 0,
+                  ok=not any((not c.ok) and c.decision != "declined" for c in result.calls))
         write_trace(text, result, {"mode": f"notch-{source}"})
         if self.learning and self.agent._turns:  # keep clean successes to learn from (stays on this Mac)
             from onyx.learn.pipeline import record_real_turn
@@ -377,8 +485,13 @@ class Server:
         if sp and sp.speaking:
             self.set_state("speaking")
             sp.wait(120)
-        if source == "voice":
-            self.follow_up_until = time.time() + 5  # a quick follow-up doesn't need another click
+        self._follow_up(source)
+
+    def _follow_up(self, source: str) -> None:
+        """After a spoken request, listen a few seconds more so a follow-up needs no click or wake word."""
+        if source == "voice" and self.audio.ready:
+            self.follow_up_until = time.time() + 6
+            self.listen_now.set()
 
     # ------------------------------------------------------------------ approvals
 
@@ -501,6 +614,7 @@ class Server:
         silence = 0
         votes: collections.deque = collections.deque(maxlen=9)
         silent_reads = 0
+        last_partial = 0.0
         session_start = time.time()
         while self.audio.ready and not self.quit.is_set():
             if (not self.hands_free and not capturing and not self._engaged() and time.time() - session_start > 1.5
@@ -510,7 +624,9 @@ class Server:
                 self.audio.drain()
                 self.send("mic_off")
                 return
-            blk = self.audio.read(1.0)
+            blk = self.audio.read(0.1 if capturing and self.ptt else 1.0)
+            if blk is None and capturing and self.ptt is not None:
+                blk = np.zeros(480, dtype=np.float32)  # keep going so a key release is noticed at once
             if blk is None:
                 silent_reads += 1
                 if silent_reads >= 4:  # no audio from the app for 4 s: release its mic, use the local one
@@ -527,6 +643,15 @@ class Server:
                     self.set_state("idle")
                 continue
             silent_reads = 0
+            if self.ptt and not capturing:
+                if self.ptt_release.is_set():  # key released before any speech: nothing to do
+                    self._end_ptt()
+                    continue
+                # Key held: start capturing at once (with the pre-roll), no voice-activity vote needed.
+                capturing, frames, silence, engaged = True, list(pre) + [blk], 0, True
+                self._utt += 1
+                last_partial = time.time()
+                continue
             if self.listen_now.is_set() and not capturing and time.time() > self.follow_up_until:
                 self.listen_now.clear()  # nobody spoke after the mic button: stop "listening"
                 self.send("heard", text="")
@@ -548,6 +673,8 @@ class Server:
                 if started:
                     capturing, frames, silence = True, list(pre), 0
                     engaged = self._engaged()
+                    self._utt += 1
+                    last_partial = time.time()
                     if speaking:
                         self.speaker.stop()
                         self.send("barge_in", during="speaking")
@@ -559,22 +686,89 @@ class Server:
                 continue
             frames.append(blk)
             silence = 0 if speech else silence + 1
-            if silence * 30 >= 600 or len(frames) * 30 >= 15000:
+            if not engaged and self._wake_utt == self._utt:
+                engaged = True  # the live caption already heard "Onyx": treat the rest as a request
+            # Live captions: re-transcribe what has been said so far a few times a second.
+            now = time.time()
+            if (engaged or self.hands_free) and not self._partial_busy and now - last_partial >= self._partial_every() \
+                    and len(frames) * 30 >= 450:
+                last_partial = now
+                self._partial_busy = True
+                threading.Thread(target=self._partial, args=(np.concatenate(frames), self._utt, engaged),
+                                 daemon=True).start()
+            held = self.ptt is not None
+            done = self.ptt_release.is_set() if held else silence * 30 >= 600
+            if done or len(frames) * 30 >= (60000 if held else 15000):
                 capturing = False
                 pre.clear()
                 votes.clear()
-                self._handle_utterance(np.concatenate(frames), engaged, strip_wake_word)
+                mode = self.ptt
+                self._utt += 1  # any caption still being computed is now stale
+                if held:
+                    discard = self.ptt_discard
+                    self._end_ptt(keep_state=not discard)
+                    if discard:
+                        continue
+                self._handle_utterance(np.concatenate(frames), engaged, strip_wake_word, mode=mode)
 
-    def _handle_utterance(self, audio, engaged: bool, strip_wake_word) -> None:
-        if len(audio) < 16000 * 0.35:  # under 350 ms: a cough or a click
-            if self.state == "listening" and not self.busy.is_set():
+    def _partial_every(self) -> float:
+        return 0.3 if getattr(self.asr, "backend", "") == "parakeet" else 0.9
+
+    def _partial(self, audio, utt: int, engaged: bool) -> None:
+        """Live caption for the utterance in progress (runs beside the capture loop)."""
+        from onyx.voice.asr import strip_wake_word
+
+        try:
+            with self._transcribe_lock:
+                if utt != self._utt:
+                    return
+                text, _ = self.asr.transcribe(audio)
+            if utt != self._utt or not text:
+                return
+            if not engaged:
+                rest = strip_wake_word(text, self.cfg.wake_words)
+                if rest is None:
+                    return  # not addressed to ONYX: show nothing
+                if self._wake_utt != utt:
+                    self._wake_utt = utt
+                    self.prewarm("wake word")
+                    self.send("wake")
+                    self.set_state("listening")
+                text = rest
+            elif self.ptt != "dictate":
+                rest = strip_wake_word(text, self.cfg.wake_words)
+                text = rest if rest else text
+            if text:
+                self.send("partial", text=text)
+        except Exception:
+            traceback.print_exc()
+        finally:
+            self._partial_busy = False
+
+    def _end_ptt(self, keep_state: bool = False) -> None:
+        self.ptt = None
+        self.ptt_discard = False
+        self.ptt_release.clear()
+        self.listen_now.clear()
+        self.follow_up_until = 0.0
+        if not keep_state and not self.busy.is_set():
+            self.send("heard", text="")
+            self.set_state("idle")
+
+    def _handle_utterance(self, audio, engaged: bool, strip_wake_word, mode: str | None = None) -> None:
+        if len(audio) < 16000 * (0.25 if mode else 0.35):  # a cough or a click
+            if self.state in ("listening", "dictating") and not self.busy.is_set():
                 self.set_state("idle")
             return
         self.set_state("transcribing") if engaged else None
-        text, _ = self.asr.transcribe(audio)
+        with self._transcribe_lock:
+            text, _ = self.asr.transcribe(audio)
         if not text:
             if engaged and not self.busy.is_set():
                 self.set_state("idle")
+            return
+        if mode == "dictate":
+            self._dictate(text)
             return
         from onyx.tools import skills_tools
 
@@ -593,7 +787,8 @@ class Server:
             return
         if not engaged and not self.hands_free:
             return  # the mic is only for the conversation you started; no wake word listening
-        request = text if engaged else strip_wake_word(text, self.cfg.wake_words)
+        stripped = strip_wake_word(text, self.cfg.wake_words)
+        request = (stripped if stripped else text) if engaged else stripped
         if request is None:
             return  # not meant for ONYX
         self.listen_now.clear()
@@ -608,7 +803,18 @@ class Server:
         if not engaged:
             self.send("wake")
         self.send("heard", text=request)
-        self.requests.put((request, "voice"))
+        self.requests.put((request, "ptt" if mode == "command" else "voice"))
+
+    def _dictate(self, raw: str) -> None:
+        from onyx.voice.dictation import clean, insert
+
+        text = clean(raw)
+        try:
+            insert(text)
+            self.send("dictation", text=text, ok=True)
+        except Exception as e:
+            self.send("dictation", text=text, ok=False, error=str(e))
+        self.set_state("idle")
 
     # ------------------------------------------------------------------ teach mode
 

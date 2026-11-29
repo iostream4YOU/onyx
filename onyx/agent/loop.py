@@ -302,6 +302,66 @@ class Agent:
         ))
         return result
 
+    def run_plan(self, request: str, plan: Any, on_event: EventFn | None = None) -> TurnResult:
+        """Run an instant command (onyx.agent.fastpath) without the model.
+
+        Tool steps go through the same pipeline as the model's calls (policy, confirmation,
+        journal, undo). The turn is added to the conversation history like any other, so a
+        follow-up such as "now play the first one" has the context it needs."""
+        from onyx.agent.fastpath import NotHandled
+
+        t0 = time.perf_counter()
+        emit = on_event or (lambda kind, data: None)
+        result = TurnResult(text="")
+        result.tainted = self.history_tainted()
+        self._request = request
+        turn: list[dict] = [{"role": "user", "content": user_message(request, "")}]
+        said: list[str] = []
+        outputs: list[str] = []
+        failure = ""
+        for step in plan.steps:
+            if step.tool:
+                n = len(result.calls)
+                call = ToolCall(step.tool, dict(step.args))
+                turn.append({"role": "assistant", "content": "<tool_call>\n" + json.dumps({"name": call.name, "arguments": call.arguments}) + "\n</tool_call>"})
+                out = self._execute(call, result, emit)
+                turn.append({"role": "tool", "content": out})
+                rec = result.calls[-1] if len(result.calls) > n else None
+                if rec is None or not rec.ok:
+                    failure = "Okay, I won't." if rec is not None and rec.decision == "declined" else out
+                    break
+                (said.append(step.say) if step.say else outputs.append(out.splitlines()[0] if out else "Done."))
+                continue
+            name = step.label or "action"
+            shown = {k: v for k, v in step.args.items() if k != "missing"}
+            emit("tool_start", {"name": name, "args": shown, "decision": "allow", "risk": int(Risk.CHANGE)})
+            start = time.perf_counter()
+            try:
+                out, ok = step.action(step.args), True
+            except NotHandled:
+                raise
+            except Exception as e:
+                out, ok = str(e), False
+            ms = (time.perf_counter() - start) * 1000
+            result.calls.append(CallRecord(name, shown, "allow", ok, out[:300], ms, int(Risk.CHANGE)))
+            emit("tool_end", {"name": name, "ok": ok, "ms": ms, "decision": "allow", "output": out[:300]})
+            if not ok:
+                failure = out
+                break
+            (said.append(step.say) if step.say else outputs.append(out))
+        if failure:
+            text = re.sub(r"^Error:\s*", "", failure.strip()).split("\n")[0]
+        else:
+            lead = ""
+            if said:
+                lead = ", then ".join([said[0]] + [s[0].lower() + s[1:] for s in said[1:]]) + "."
+            text = " ".join(x for x in [lead] + outputs if x).strip() or "Done."
+        turn.append({"role": "assistant", "content": text})
+        self._commit(turn)
+        result.text = text
+        result.total_ms = (time.perf_counter() - t0) * 1000
+        return result
+
     # ------------------------------------------------------------------ tools
 
     def _execute(self, call: ToolCall, result: TurnResult, emit: EventFn) -> str:

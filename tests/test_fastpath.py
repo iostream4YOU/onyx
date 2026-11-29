@@ -1,0 +1,141 @@
+"""Instant commands: parsing, and running through the agent's safety pipeline without the model."""
+
+import pytest
+
+from onyx.agent import fastpath
+from onyx.agent.loop import Agent
+from onyx.llm.fake import ScriptedLLM
+from onyx.mac.osa import MacError
+from onyx.tools import load_all
+
+INSTALLED = {"calculator": "Calculator", "notes": "Notes", "safari": "Safari", "brave browser": "Brave Browser",
+             "music": "Music", "spotify": "Spotify", "textedit": "TextEdit"}
+
+
+@pytest.fixture(autouse=True)
+def fake_apps(monkeypatch):
+    def resolve(name):
+        n = name.lower().strip()
+        n = {"brave": "brave browser", "chrome": "google chrome"}.get(n, n)
+        if n in INSTALLED:
+            return INSTALLED[n], f"/Applications/{INSTALLED[n]}.app"
+        raise MacError(f"I couldn't find an app called '{name}'.")
+
+    monkeypatch.setattr("onyx.tools.apps.resolve_app", resolve)
+
+
+def steps(text, voice=False):
+    p = fastpath.parse(text, voice=voice)
+    return None if p is None else [(s.tool or s.label, s.args) for s in p.steps]
+
+
+@pytest.mark.parametrize("text,expected", [
+    ("Launch Calculator please", [("open_app", {"name": "Calculator"})]),
+    ("hey onyx, can you open notes", [("open_app", {"name": "Notes"})]),
+    ("set the volume to 30", [("set_volume", {"level": 30})]),
+    ("volume 45%", [("set_volume", {"level": 45})]),
+    ("turn on dark mode", [("set_dark_mode", {"enabled": True})]),
+    ("turn off dark mode", [("set_dark_mode", {"enabled": False})]),
+    ("set a timer for 10 minutes", [("set_timer", {"minutes": 10.0})]),
+    ("5 minute timer for tea", [("set_timer", {"minutes": 5.0, "label": "Tea"})]),
+    ("timer for 30 seconds", [("set_timer", {"minutes": 0.5})]),
+    ("next song", [("control_music", {"action": "next"})]),
+    ("pause the music", [("control_music", {"action": "pause"})]),
+    ("search best ramen in tokyo", [("search_web", {"query": "best ramen in tokyo"})]),
+    ("search best ramen in tokyo on brave", [("search_web", {"query": "best ramen in tokyo", "browser": "Brave Browser"})]),
+    ("search lo-fi on youtube", [("open_url", {"url": "https://www.youtube.com/results?search_query=lo-fi"})]),
+    ("open youtube in safari", [("open_url", {"url": "youtube", "browser": "Safari"})]),
+    ("open a new google doc", [("open_url", {"url": "https://docs.new"})]),
+    ("remind me tomorrow at 9am to pay rent", [("create_reminder", {"title": "Pay rent", "due": "tomorrow at 9am"})]),
+    ("remind me to call mom at 6", [("create_reminder", {"title": "Call mom", "due": "at 6"})]),
+    ("quit spotify", [("quit_app", {"name": "Spotify"})]),
+    ("play billie jean on youtube", [("youtube", {"query": "billie jean"})]),
+])
+def test_parses_common_commands(text, expected):
+    assert steps(text) == expected
+
+
+def test_compound_request_from_the_nixi_demo_becomes_one_step():
+    # "open Brave and search X in YouTube": open the YouTube search in Brave (opening Brave is implied).
+    assert steps("Hey Onyx, can you open Brave and search up Avengers Doomsday trailer in YouTube?") == [
+        ("open_url", {"url": "https://www.youtube.com/results?search_query=Avengers+Doomsday+trailer",
+                      "browser": "Brave Browser"})]
+
+
+def test_browser_that_is_not_installed_falls_back_and_says_so():
+    p = fastpath.parse("open chrome and search up the avengers trailer in youtube")
+    assert [s.tool for s in p.steps] == ["open_url"] and "browser" not in p.steps[0].args
+    assert "Google Chrome isn't installed" in p.summary
+
+
+def test_sequences_keep_their_order():
+    assert steps("open notes and type hello world", voice=True) == [
+        ("open_app", {"name": "Notes"}), ("type_text", {"text": "hello world"})]
+    assert steps("type hello world") is None  # typing only by voice: a typed request would land in ONYX itself
+
+
+@pytest.mark.parametrize("text", [
+    "open the file I downloaded yesterday", "search for that error", "what's on my screen", "write an email to sam",
+    "summarize this page", "find my resume", "who is the president", "open zzzyzzx", "tell me a joke",
+    "search tom and jerry and open it in safari later",
+])
+def test_anything_it_does_not_fully_understand_goes_to_the_model(text):
+    assert fastpath.parse(text) is None
+
+
+def test_run_plan_uses_the_safety_pipeline_and_records_history():
+    calls = []
+    agent = Agent(ScriptedLLM(["unused"]), load_all(),
+                  mocks={"open_url": lambda url, browser="": calls.append((url, browser)) or f"Opened {url}."})
+    plan = fastpath.parse("open brave and search up avengers trailer in youtube")
+    events = []
+    r = agent.run_plan("open brave and search up avengers trailer in youtube", plan,
+                       on_event=lambda k, d: events.append(k))
+    assert calls == [("https://www.youtube.com/results?search_query=avengers+trailer", "Brave Browser")]
+    assert r.text == "Searching YouTube for avengers trailer in Brave."
+    assert events == ["tool_start", "tool_end"] and r.steps == 0 and r.llm == []
+    # The turn is in the conversation, so the model sees it on a follow-up.
+    hist = agent.history
+    assert hist[0]["role"] == "user" and "open_url" in hist[1]["content"] and hist[-1]["content"] == r.text
+
+
+def test_run_plan_reports_failures_plainly():
+    def boom(action):
+        raise MacError("Neither Spotify nor Music is running. Open one first.")
+
+    agent = Agent(ScriptedLLM(["unused"]), load_all(), mocks={"control_music": boom})
+    r = agent.run_plan("next song", fastpath.parse("next song"))
+    assert r.text == "Neither Spotify nor Music is running. Open one first."
+    assert r.calls[0].ok is False
+
+
+def test_built_in_actions_answer_directly():
+    r = Agent(ScriptedLLM(["unused"]), load_all()).run_plan("what time is it", fastpath.parse("what time is it"))
+    assert r.text.startswith("It's ") and ("AM" in r.text or "PM" in r.text)
+
+
+def test_not_handled_hands_over_to_the_model(monkeypatch):
+    monkeypatch.setattr("onyx.tools.web.front_tab", lambda: ("Safari", "https://example.com"))
+    agent = Agent(ScriptedLLM(["unused"]), load_all())
+    with pytest.raises(fastpath.NotHandled):
+        agent.run_plan("play the first video", fastpath.parse("play the first video"))
+
+
+def test_first_video_on_a_youtube_results_page(monkeypatch):
+    nav = []
+    monkeypatch.setattr("onyx.tools.web.front_tab",
+                        lambda: ("Brave Browser", "https://www.youtube.com/results?search_query=avengers+doomsday+trailer"))
+    monkeypatch.setattr("onyx.tools.web.youtube_results", lambda q, limit=5: [f"https://www.youtube.com/watch?v=v{i}" for i in range(limit)])
+    monkeypatch.setattr("onyx.tools.web.navigate_tab", lambda app, url: nav.append((app, url)))
+    r = Agent(ScriptedLLM(["unused"]), load_all()).run_plan("now play the first video", fastpath.parse("Okay, now can you play the first video?"))
+    assert nav == [("Brave Browser", "https://www.youtube.com/watch?v=v0")]
+    assert r.text == "Playing the first video."
+
+
+def test_parsing_is_fast():
+    import time
+
+    t = time.perf_counter()
+    for _ in range(200):
+        fastpath.parse("open brave and search up avengers doomsday trailer in youtube")
+    assert (time.perf_counter() - t) / 200 < 0.005  # well under 5 ms each

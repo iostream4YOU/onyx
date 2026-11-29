@@ -1,4 +1,12 @@
-"""Speech to text with faster-whisper, on the Apple GPU (Metal) when available, else the CPU."""
+"""Speech to text.
+
+Default: NVIDIA Parakeet TDT 0.6B v3 (int8 ONNX) on the CPU. On an M2 it transcribes a
+2 s phrase in ~55 ms and a 7 s sentence in ~150 ms, against 640-760 ms for Whisper small
+on the GPU, which is what makes live captions while you speak practical. Whisper
+(faster-whisper) stays as the fallback and for anyone who sets ONYX_ASR_MODEL=small.en.
+
+Speech recognition uses NVIDIA Parakeet TDT 0.6B v3, licensed under CC-BY-4.0.
+"""
 
 from __future__ import annotations
 
@@ -19,11 +27,36 @@ BIAS = (
 )
 
 
-class Transcriber:
-    def __init__(self, model: str = "small.en", extra_vocab: list[str] | None = None) -> None:
-        from faster_whisper import WhisperModel
+PARAKEET = "nemo-parakeet-tdt-0.6b-v3"
 
+
+def _parakeet():
+    import os
+
+    import onnx_asr
+    import onnxruntime as ort
+
+    so = ort.SessionOptions()
+    so.intra_op_num_threads = int(os.environ.get("ONYX_ASR_THREADS", "4"))
+    # The plain CPU provider is ~4x faster here than Core ML, which splits this graph into 300+ pieces.
+    return onnx_asr.load_model(PARAKEET, quantization="int8", providers=["CPUExecutionProvider"], sess_options=so)
+
+
+class Transcriber:
+    def __init__(self, model: str = "parakeet", extra_vocab: list[str] | None = None) -> None:
         import os
+
+        self.backend = "whisper"
+        self.parakeet = None
+        if model in ("parakeet", "auto"):
+            try:
+                self.parakeet = _parakeet()
+                self.backend, self.device, self.model, self.prompt = "parakeet", "cpu", None, ""
+                return
+            except Exception as e:  # onnx-asr missing or the model can't be fetched: use Whisper
+                print(f"Parakeet unavailable ({e}); using Whisper", flush=True)
+                model = "small.en"
+        from faster_whisper import WhisperModel
 
         # The Metal backend transcribes ~1.8x faster than the CPU on an M2 (802 vs 1459 ms for a 6 s
         # sentence, identical text). It runs while the LLM is idle, so they don't compete.
@@ -43,6 +76,10 @@ class Transcriber:
 
     def transcribe(self, audio: np.ndarray) -> tuple[str, float]:
         t0 = time.perf_counter()
+        if self.parakeet is not None:
+            text = str(self.parakeet.recognize(np.asarray(audio, dtype=np.float32), sample_rate=16000) or "").strip()
+            ms = (time.perf_counter() - t0) * 1000
+            return ("" if text.lower().strip(" .!?") in {h.strip(" .!?") for h in HALLUCINATIONS} else text), ms
         segments, _ = self.model.transcribe(
             audio,
             language="en",

@@ -16,6 +16,7 @@ final class NotchPanel: NSPanel {
         hidesOnDeactivate = false
         isReleasedWhenClosed = false
         animationBehavior = .none
+        acceptsMouseMovedEvents = true
         ignoresMouseEvents = true
     }
 
@@ -40,15 +41,20 @@ struct NotchGeometry {
     }
 }
 
-/// Owns the panel: sizes it to the current state, and opens it when the notch is clicked.
+/// Owns the panel.
+///
+/// The window never changes size: it is as big as the largest state and transparent, and the
+/// black island springs around inside it. Resizing a window during an animation is what makes
+/// notch apps stutter; this way every frame is pure SwiftUI. Clicks pass through everywhere
+/// except over the island itself (the panel ignores the mouse until the pointer is over it).
 final class NotchController {
     private let model: OnyxModel
     private let panel = NotchPanel()
     private var geo = NotchGeometry.current()
     private var bag = Set<AnyCancellable>()
     private var monitors: [Any] = []
-    private var shrink: DispatchWorkItem?
-    private let margin: CGFloat = 30  // room for the shadow around the open panel
+    private var hotKeys: HotKeys?
+    private let margin: CGFloat = 30  // room for the shadow and glow around the island
 
     init(model: OnyxModel) {
         self.model = model
@@ -59,24 +65,28 @@ final class NotchController {
         host.wantsLayer = true
         host.layer?.backgroundColor = NSColor.clear.cgColor
         panel.contentView = host
-        panel.setFrame(frame(for: collapsedWindowSize), display: true)
+        panel.setFrame(windowFrame, display: true)
         panel.orderFrontRegardless()
 
-        // @Published fires in willSet: resize on the next run-loop turn, after the value has changed,
-        // otherwise SwiftUI lays out synchronously with the old state and keeps it.
+        // @Published fires in willSet: act on the next run-loop turn, after the value has changed.
         model.$expanded.removeDuplicates().receive(on: DispatchQueue.main).sink { [weak self] open in
             self?.apply(open: open)
         }.store(in: &bag)
+        model.$island.receive(on: DispatchQueue.main).sink { [weak self] _ in
+            self?.updatePointer(NSEvent.mouseLocation)
+        }.store(in: &bag)
 
-        // Clicks outside ONYX's own windows: notch click opens, anything else closes.
+        // Clicks outside ONYX's own windows: notch click opens, anything else closes the panel.
         if let m = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown], handler: { [weak self] _ in
             self?.globalClick(at: NSEvent.mouseLocation)
         }) { monitors.append(m) }
-        // Hovering over the closed notch makes it swell slightly, so it's clearly clickable.
+        // Track the pointer everywhere: over the island the panel takes clicks, elsewhere they pass through.
         if let m = NSEvent.addGlobalMonitorForEvents(matching: [.mouseMoved], handler: { [weak self] _ in
-            guard let self else { return }
-            let over = !self.model.expanded && self.notchHitRect.contains(NSEvent.mouseLocation)
-            if over != self.model.peek { self.model.peek = over }
+            self?.updatePointer(NSEvent.mouseLocation)
+        }) { monitors.append(m) }
+        if let m = NSEvent.addLocalMonitorForEvents(matching: [.mouseMoved], handler: { [weak self] event in
+            self?.updatePointer(NSEvent.mouseLocation)
+            return event
         }) { monitors.append(m) }
         // Dragging a file onto the closed notch opens the panel so it can be dropped there.
         if let m = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDragged], handler: { [weak self] _ in
@@ -86,7 +96,7 @@ final class NotchController {
             let types = NSPasteboard(name: .drag).types ?? []
             if near && types.contains(.fileURL) { self.model.expand(focus: false) }
         }) { monitors.append(m) }
-        // Escape closes the panel while it has focus.
+        // Keys while the panel has focus.
         if let m = NSEvent.addLocalMonitorForEvents(matching: [.keyDown], handler: { [weak self] event in
             guard let self, self.model.expanded else { return event }
             let cmd = event.modifierFlags.contains(.command)
@@ -97,27 +107,29 @@ final class NotchController {
             return event
         }) { monitors.append(m) }
 
+        hotKeys = HotKeys(model: model)
+        model.nowPlaying = NowPlaying(model: model)
+
         NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in
             guard let self else { return }
             self.geo = NotchGeometry.current()
             self.model.notchSize = self.geo.notch
             self.model.hasNotch = self.geo.hasNotch
-            self.panel.setFrame(self.frame(for: self.model.expanded ? self.expandedWindowSize : self.collapsedWindowSize), display: true)
+            self.panel.setFrame(self.windowFrame, display: true)
         }
     }
 
-    private var collapsedWindowSize: CGSize {
-        // Wide enough for the "wings" shown while ONYX works in the background.
-        CGSize(width: geo.notch.width + 2 * 62 + 2 * OnyxModel.ear, height: geo.notch.height + 14)  // + room for the hover peek and glow
-    }
-
-    private var expandedWindowSize: CGSize {
-        CGSize(width: OnyxModel.expandedSize.width + 2 * margin, height: OnyxModel.expandedSize.height + margin)
-    }
-
-    private func frame(for size: CGSize) -> NSRect {
+    private var windowFrame: NSRect {
         let f = geo.screen.frame
-        return NSRect(x: f.midX - size.width / 2, y: f.maxY - size.height, width: size.width, height: size.height)
+        let w = OnyxModel.expandedSize.width + 2 * margin, h = OnyxModel.expandedSize.height + margin
+        return NSRect(x: f.midX - w / 2, y: f.maxY - h, width: w, height: h)
+    }
+
+    /// The island as it is now, in screen coordinates (slightly padded so its edge still counts).
+    private var islandRect: NSRect {
+        let f = geo.screen.frame
+        let s = model.shapeSize
+        return NSRect(x: f.midX - s.width / 2 - 4, y: f.maxY - s.height - 4, width: s.width + 8, height: s.height + 4)
     }
 
     /// The notch, padded slightly so a click on its edge still counts.
@@ -127,20 +139,26 @@ final class NotchController {
         return NSRect(x: f.midX - w / 2, y: f.maxY - h, width: w, height: h)
     }
 
+    private func updatePointer(_ p: NSPoint) {
+        let overIsland = islandRect.contains(p)
+        let takesClicks = overIsland && model.island != .idle || model.expanded && islandRect.contains(p)
+        if panel.ignoresMouseEvents == takesClicks { panel.ignoresMouseEvents = !takesClicks }
+        let peek = !model.expanded && notchHitRect.contains(p) && (model.island == .idle || model.island == .peek)
+        if peek != model.peek { model.peek = peek }
+        if model.hovering != overIsland { model.hovering = overIsland }
+    }
+
     private func globalClick(at point: NSPoint) {
-        Log.write("click \(point) notch=\(notchHitRect.contains(point))")
-        if notchHitRect.contains(point) {
-            model.toggle()
-        } else if model.expanded && !panel.frame.contains(point) {
+        if notchHitRect.contains(point) && !model.expanded {
+            model.expand(focus: true, why: "notch click")
+        } else if model.expanded && !islandRect.contains(point) {
             model.collapse()
         }
     }
 
     private func apply(open: Bool) {
         Log.write("apply open=\(open)")
-        shrink?.cancel()
         if open {
-            panel.setFrame(frame(for: expandedWindowSize), display: true)
             panel.ignoresMouseEvents = false
             if model.wantsFocus {
                 NSApp.activate(ignoringOtherApps: true)
@@ -149,15 +167,8 @@ final class NotchController {
                 panel.orderFrontRegardless()
             }
         } else {
-            panel.ignoresMouseEvents = true
             if NSApp.isActive { NSApp.deactivate() }  // hand focus back to the app you were using
-            // Let the closing animation finish before shrinking the window to the notch.
-            let work = DispatchWorkItem { [weak self] in
-                guard let self, !self.model.expanded else { return }
-                self.panel.setFrame(self.frame(for: self.collapsedWindowSize), display: true)
-            }
-            shrink = work
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5, execute: work)
+            updatePointer(NSEvent.mouseLocation)
         }
     }
 }

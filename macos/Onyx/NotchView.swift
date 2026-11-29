@@ -7,6 +7,8 @@ import SwiftUI
 struct NotchShape: Shape {
     var topRadius: CGFloat
     var bottomRadius: CGFloat
+    /// true leaves out the top edge (along the screen's top), for strokes that trace the outline.
+    var open: Bool = false
 
     var animatableData: AnimatablePair<CGFloat, CGFloat> {
         get { AnimatablePair(topRadius, bottomRadius) }
@@ -25,7 +27,7 @@ struct NotchShape: Shape {
         p.addQuadCurve(to: CGPoint(x: r.maxX - t, y: r.maxY - b), control: CGPoint(x: r.maxX - t, y: r.maxY))
         p.addLine(to: CGPoint(x: r.maxX - t, y: r.minY + t))
         p.addQuadCurve(to: CGPoint(x: r.maxX, y: r.minY), control: CGPoint(x: r.maxX - t, y: r.minY))
-        p.closeSubpath()
+        if !open { p.closeSubpath() }
         return p
     }
 }
@@ -37,30 +39,70 @@ struct NotchView: View {
 
     var body: some View {
         let size = model.shapeSize
+        let island = model.island
+        let compact = island != .idle && island != .peek && island != .expanded
+        let top: CGFloat = island == .expanded ? OnyxModel.ear : (compact ? 10 : 6)
+        let bottom: CGFloat = island == .expanded ? 28 : (compact ? (island == .timer || island == .music ? 12 : 22) : 10)
         ZStack(alignment: .top) {
-            NotchShape(topRadius: model.expanded ? OnyxModel.ear : 6, bottomRadius: model.expanded ? 28 : 10)
-                .fill(Color.black)
+            // Glow behind the shape while the model is thinking.
+            // Always present so it grows with the shape; paused and invisible unless the model is thinking.
+            EdgeGlow(top: top, bottom: bottom, colors: [Color(red: 0.25, green: 0.85, blue: 1), Color(red: 0.55, green: 0.4, blue: 1),
+                                                       Color(red: 1, green: 0.35, blue: 0.75), Color(red: 1, green: 0.7, blue: 0.3)],
+                     active: island == .thinking)
                 .frame(width: size.width, height: size.height)
-                .shadow(color: model.expanded ? .black.opacity(0.5) : Color(red: 0.4, green: 0.6, blue: 1).opacity(model.peek ? 0.55 : 0), radius: model.expanded ? 16 : 6, y: model.expanded ? 8 : 2)
-                .opacity(model.hasNotch || model.expanded || model.liveActivity ? 1 : 0)
+            NotchShape(topRadius: top, bottomRadius: bottom)
+                .fill(Color.black)
+                .overlay {
+                    // The music card takes on the cover's colour, softly, from the bottom.
+                    if island == .musicCard {
+                        NotchShape(topRadius: top, bottomRadius: bottom)
+                            .fill(LinearGradient(colors: [.clear, model.artTint.opacity(0.28)], startPoint: .top, endPoint: .bottom))
+                            .transition(.opacity)
+                    }
+                }
+                .frame(width: size.width, height: size.height)
+                .shadow(color: island == .expanded || compact ? .black.opacity(0.45) : Color(red: 0.4, green: 0.6, blue: 1).opacity(island == .peek ? 0.55 : 0),
+                        radius: island == .expanded ? 18 : (compact ? 10 : 6), y: island == .expanded ? 8 : 3)
+                .opacity(model.hasNotch || island != .idle ? 1 : 0)
 
-            if model.expanded {
-                ExpandedView(model: model)
-                    .frame(width: size.width - 2 * OnyxModel.ear - 36, height: size.height - model.notchSize.height - 18)
-                    .padding(.top, model.notchSize.height + 4)
-                    .transition(.asymmetric(insertion: .opacity.animation(.easeOut(duration: 0.25).delay(0.12)),
-                                            removal: .opacity.animation(.easeIn(duration: 0.1))))
-            } else if model.liveActivity {
-                LiveActivity(model: model)
-                    .frame(width: size.width - 28, height: model.notchSize.height)
-                    .transition(.opacity)
+            Group {
+                if island == .expanded {
+                    ExpandedView(model: model)
+                        .frame(width: size.width - 2 * OnyxModel.ear - 36, height: size.height - model.notchSize.height - 18)
+                        .padding(.top, model.notchSize.height + 4)
+                        .transition(.asymmetric(insertion: .opacity.animation(.easeOut(duration: 0.25).delay(0.12)),
+                                                removal: .opacity.animation(.easeIn(duration: 0.1))))
+                } else if compact {
+                    CompactIsland(model: model)
+                        .frame(width: size.width, height: size.height, alignment: .top)
+                        .transition(.asymmetric(insertion: .opacity.animation(.easeOut(duration: 0.22).delay(0.08)),
+                                                removal: .opacity.animation(.easeIn(duration: 0.12))))
+                        .onTapGesture {
+                            if island != .music && island != .musicCard { model.expand(focus: true, why: "island tap") }
+                        }
+                }
+            }
+            .frame(width: size.width, height: size.height, alignment: .top)
+            .clipShape(NotchShape(topRadius: top, bottomRadius: bottom))
+
+            // A comet runs around the edge when something finishes (green), or a timer rings (orange).
+            TraceRing(tick: model.successTick, top: top, bottom: bottom,
+                      color: model.resultIcon == "bell.fill" ? .orange : Color(red: 0.35, green: 0.95, blue: 0.6))
+                .frame(width: size.width, height: size.height)
+        }
+        .keyframeAnimator(initialValue: 0.0, trigger: model.errorTick) { content, x in
+            content.offset(x: x)
+        } keyframes: { _ in
+            KeyframeTrack {
+                CubicKeyframe(-9, duration: 0.06)
+                CubicKeyframe(8, duration: 0.08)
+                CubicKeyframe(-6, duration: 0.08)
+                CubicKeyframe(4, duration: 0.07)
+                CubicKeyframe(-2, duration: 0.06)
+                CubicKeyframe(0, duration: 0.08)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-        .onHover { model.hovering = $0 }
-        .animation(.spring(response: 0.42, dampingFraction: 0.78), value: model.expanded)
-        .animation(.spring(response: 0.35, dampingFraction: 0.85), value: model.liveActivity)
-        .animation(.spring(response: 0.25, dampingFraction: 0.7), value: model.peek)
         .preferredColorScheme(.dark)
     }
 }
@@ -142,31 +184,6 @@ struct Waveform: View {
             let lo = Int(pos), hi = min(b.count - 1, lo + 1), f = pos - Double(lo)
             return min(1, b[lo] * (1 - f) + b[hi] * f)
         }
-    }
-}
-
-// MARK: - Collapsed "live activity"
-
-/// While ONYX works with the panel closed, small wings grow out either side of the notch.
-struct LiveActivity: View {
-    @ObservedObject var model: OnyxModel
-
-    var body: some View {
-        HStack {
-            if model.state == "teaching" {
-                Circle().fill(Color.red).frame(width: 10, height: 10).padding(.leading, 9)
-                    .shadow(color: .red.opacity(0.8), radius: 4)
-            } else {
-                Orb(state: model.state, level: model.level, size: 16).padding(.leading, 6)
-            }
-            Spacer()
-            if model.state == "thinking" || model.state == "transcribing" {
-                ProgressView().controlSize(.small).scaleEffect(0.7).padding(.trailing, 8)
-            } else {
-                Waveform(state: model.state, level: model.level, bars: 4, bands: model.state == "speaking" ? model.outBands : model.micBands).padding(.trailing, 8)
-            }
-        }
-        .contentShape(Rectangle())
     }
 }
 

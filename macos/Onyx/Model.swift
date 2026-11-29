@@ -34,6 +34,17 @@ struct Turn: Identifiable {
     var footnote = ""
 }
 
+/// What the notch is showing. Each has its own size; the shape springs between them.
+enum Island: Equatable {
+    case idle, peek, timer, music, musicCard, listening, dictating, working, thinking, result, confirm, expanded
+}
+
+struct LiveTimer: Identifiable, Equatable {
+    let id = UUID()
+    let label: String
+    let ends: Date
+}
+
 struct ConfirmRequest: Identifiable {
     let id: String
     let what: String
@@ -42,13 +53,13 @@ struct ConfirmRequest: Identifiable {
 
 /// Everything the notch UI shows. Updated from engine events on the main thread.
 final class OnyxModel: ObservableObject {
-    @Published var expanded = false
+    @Published var expanded = false { didSet { if oldValue != expanded { refresh() } } }
     @Published var state = "starting"
     @Published var detail = "Starting up"
     @Published var ready = false
     @Published var turns: [Turn] = []
     @Published var heard = ""
-    @Published var confirm: ConfirmRequest?
+    @Published var confirm: ConfirmRequest? { didSet { refresh() } }
     @Published var level: Double = 0
     @Published var handsFree = true
     @Published var speak = true
@@ -60,16 +71,53 @@ final class OnyxModel: ObservableObject {
     @Published var errorText = ""
     @Published var stats = ""
     @Published var footnote = ""
-    @Published var peek = false  // pointer is over the closed notch
-    @Published var dropTargeted = false
+    @Published var peek = false { didSet { if oldValue != peek { refresh() } } }  // pointer is over the closed notch
+    @Published var dropTargeted = false { didSet { if oldValue != dropTargeted { refresh() } } }
     @Published var teachSteps = 0
     @Published var micBands = [Double](repeating: 0, count: 9)  // your voice, live
     @Published var outBands = [Double](repeating: 0, count: 9)  // ONYX's voice, live
 
+    // The compact island
+    @Published private(set) var island: Island = .idle
+    @Published var captionStable = ""   // live caption: the part that has settled
+    @Published var captionFresh = ""    // ...and the words that just arrived (drawn lighter, then settle)
+    @Published var status = ""          // what ONYX is doing right now ("Searching YouTube for ...")
+    @Published var resultText = ""
+    @Published var resultOK = true
+    @Published var resultBadge = ""     // "⚡ 38 ms" for instant commands, "2.1 s" otherwise
+    @Published var resultIcon = ""      // SF Symbol override (timer done, typed)
+    @Published var successTick = 0      // bumps -> the ring traces the island once
+    @Published var errorTick = 0        // bumps -> the island shakes
+    @Published var timers: [LiveTimer] = []
+    @Published var pttMode: String?     // "command" | "dictate" while a talk key is held
+    @Published var track: Track?        // what Apple Music / Spotify is playing
+    @Published var artwork: NSImage?
+    @Published var artTint: Color = Color(red: 1, green: 0.35, blue: 0.55)
+    var nowPlaying: NowPlaying?
+    private var resultUntil = Date.distantPast
+    private var islandWork: DispatchWorkItem?
+    private var settleWork: DispatchWorkItem?
+    private var pttStartWork: DispatchWorkItem?
+
     var notchSize = CGSize(width: 200, height: 32)
     var hasNotch = true
     var wantsFocus = false
-    var hovering = false { didSet { if hovering { cancelAutoCollapse() } else if state == "idle" { scheduleAutoCollapse() } } }
+    var hovering = false {
+        didSet {
+            guard oldValue != hovering else { return }
+            if hovering { cancelAutoCollapse(); hoverStart = Date() } else { hoverEnd = Date(); if state == "idle" { scheduleAutoCollapse() } }
+            if island == .music || island == .musicCard {
+                // Open the music card only after a short dwell, and keep it briefly after the pointer
+                // leaves, so passing the top of the screen doesn't pop it and reaching for a button doesn't close it.
+                DispatchQueue.main.asyncAfter(deadline: .now() + (hovering ? 0.3 : 0.36)) { [weak self] in self?.refresh() }
+            }
+        }
+    }
+    private var hoverStart = Date.distantFuture
+    private var hoverEnd = Date.distantPast
+    private var hoverIntent: Bool {
+        hovering ? Date().timeIntervalSince(hoverStart) >= 0.28 : (island == .musicCard && Date().timeIntervalSince(hoverEnd) < 0.34)
+    }
     weak var backend: Backend?
     let audio = AudioIO()
     private var collapseWork: DispatchWorkItem?
@@ -78,16 +126,223 @@ final class OnyxModel: ObservableObject {
     static let ear: CGFloat = 14
 
     var busy: Bool { ["listening", "transcribing", "thinking", "speaking", "waiting", "reading", "teaching"].contains(state) }
-    var liveActivity: Bool { !expanded && busy }
     var current: Turn? { turns.last }
 
-    /// Size of the black shape: the notch itself, the notch with "wings" while working, or the full panel.
-    var shapeSize: CGSize {
-        if expanded { return Self.expandedSize }
-        if liveActivity { return CGSize(width: notchSize.width + 2 * 62, height: notchSize.height) }
-        if peek || dropTargeted { return CGSize(width: notchSize.width + 2 * 6 + 16, height: notchSize.height + 5) }
-        return CGSize(width: notchSize.width + 2 * 6, height: notchSize.height)
+    /// Size of the black shape for each island state.
+    var shapeSize: CGSize { size(for: island) }
+
+    static let rowHeight: CGFloat = 40
+
+    func size(for i: Island) -> CGSize {
+        let nw = notchSize.width, nh = notchSize.height
+        switch i {
+        case .idle: return CGSize(width: nw + 12, height: nh)
+        case .peek: return CGSize(width: nw + 34, height: nh + 6)
+        case .timer: return CGSize(width: nw + 156, height: nh)
+        case .music: return CGSize(width: nw + 112, height: nh)
+        case .musicCard: return CGSize(width: max(nw + 230, 440), height: nh + 72)
+        case .listening, .dictating, .working, .thinking:
+            return CGSize(width: max(nw + 210, 430), height: nh + Self.rowHeight)
+        case .result:
+            let font = NSFont.systemFont(ofSize: 13.5, weight: .medium)
+            let textW = (resultText as NSString).size(withAttributes: [.font: font]).width
+            let w = min(470, max(nw + 170, textW + 2 * Self.ear + 50))
+            return CGSize(width: w, height: nh + 16 + CGFloat(resultLines(width: w)) * 18 + 10)
+        case .confirm: return CGSize(width: max(nw + 260, 480), height: nh + 104)
+        case .expanded: return Self.expandedSize
+        }
     }
+
+    func resultLines(width: CGFloat) -> Int {
+        let font = NSFont.systemFont(ofSize: 13.5, weight: .medium)
+        let r = (resultText as NSString).boundingRect(with: NSSize(width: width - 2 * Self.ear - 44, height: 2000),
+                                                       options: [.usesLineFragmentOrigin], attributes: [.font: font])
+        return min(4, max(1, Int(ceil(r.height / 17))))
+    }
+
+    /// Picks the state from everything we know, and springs the shape to it.
+    func refresh() {
+        let next: Island = {
+            if expanded { return .expanded }
+            if confirm != nil { return .confirm }
+            if pttMode == "dictate" { return .dictating }
+            if pttMode == "command" { return .listening }
+            if Date() < resultUntil && !resultText.isEmpty { return .result }
+            switch state {
+            case "listening", "transcribing": return .listening
+            case "dictating": return .dictating
+            case "working": return .working
+            case "thinking", "reading": return .thinking
+            case "speaking": return resultText.isEmpty ? .thinking : .result
+            default: break
+            }
+            if !timers.isEmpty { return .timer }
+            if let t = track, t.playing || island == .musicCard && hoverIntent {
+                return hoverIntent ? .musicCard : .music
+            }
+            if peek || dropTargeted { return .peek }
+            return .idle
+        }()
+        guard next != island else { return }
+        let a = size(for: island), b = size(for: next)
+        let growing = b.width * b.height > a.width * a.height
+        if next == .idle || next == .timer { DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in self?.clearIfIdle() } }
+        withAnimation(growing ? .spring(response: 0.46, dampingFraction: 0.72) : .spring(response: 0.36, dampingFraction: 0.92)) {
+            island = next
+        }
+    }
+
+    private func clearIfIdle() {
+        guard island == .idle || island == .timer else { return }
+        captionStable = ""; captionFresh = ""; status = ""
+    }
+
+    private func showResult(_ text: String, ok: Bool, badge: String = "", icon: String = "", seconds: Double? = nil) {
+        resultText = text
+        resultOK = ok
+        resultBadge = badge
+        resultIcon = icon
+        let secs = seconds ?? min(12, 2.4 + Double(text.count) * 0.045)
+        resultUntil = Date().addingTimeInterval(secs)
+        if ok { successTick += 1 } else { errorTick += 1 }
+        refresh()
+        scheduleRefresh(after: secs + 0.05)
+    }
+
+    private func scheduleRefresh(after secs: Double) {
+        islandWork?.cancel()
+        let w = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            if self.hovering && self.island == .result {  // still reading it: wait
+                self.resultUntil = Date().addingTimeInterval(1.5)
+                self.scheduleRefresh(after: 1.55)
+                return
+            }
+            self.refresh()
+        }
+        islandWork = w
+        DispatchQueue.main.asyncAfter(deadline: .now() + secs, execute: w)
+    }
+
+    /// A new live caption: keep the words that didn't change, draw the new ones lighter, let them settle.
+    private func setCaption(_ text: String) {
+        let old = captionStable + captionFresh
+        var common = text.commonPrefix(with: old).count
+        if common < text.count, let space = text.prefix(common).lastIndex(of: " ") {  // whole words only
+            common = text.distance(from: text.startIndex, to: space) + 1
+        }
+        captionStable = String(text.prefix(common))
+        captionFresh = String(text.dropFirst(common))
+        settleWork?.cancel()
+        let w = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            withAnimation(.easeOut(duration: 0.35)) {
+                self.captionStable += self.captionFresh
+                self.captionFresh = ""
+            }
+        }
+        settleWork = w
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.28, execute: w)
+    }
+
+    // MARK: now playing
+
+    func setTrack(_ t: Track?, artwork art: NSImage?, keepArt: Bool = false) {
+        track = t
+        if t == nil { artwork = nil } else if !keepArt { artwork = art }
+        refresh()
+    }
+
+    func setArtwork(_ image: NSImage?) {
+        withAnimation(.easeOut(duration: 0.3)) {
+            artwork = image
+            if let image { artTint = NowPlaying.tint(of: image) }
+        }
+    }
+
+    // MARK: dev preview
+
+    /// Plays a scripted sequence of engine events through the UI, to check animations without a mic.
+    /// Only reachable with ONYX_DEV=1 (see App.swift); nothing is executed.
+    func preview(_ kind: String) {
+        let steps: [(Double, [String: Any])]
+        switch kind {
+        case "voice":
+            steps = [(0, ["type": "status", "state": "listening"]),
+                     (0.5, ["type": "partial", "text": "Can you"]),
+                     (0.9, ["type": "partial", "text": "Can you open Brave and"]),
+                     (1.3, ["type": "partial", "text": "Can you open Brave and search up Avengers"]),
+                     (1.7, ["type": "partial", "text": "Can you open Brave and search up Avengers Doomsday trailer in YouTube"]),
+                     (2.2, ["type": "status", "state": "working", "detail": "Searching YouTube for Avengers Doomsday trailer in Brave"]),
+                     (2.25, ["type": "plan", "steps": ["Searching YouTube for Avengers Doomsday trailer in Brave"]]),
+                     (2.35, ["type": "answer", "text": "Searching YouTube for Avengers Doomsday trailer in Brave.", "ms": 41, "fast": true, "ok": true]),
+                     (2.4, ["type": "status", "state": "idle"])]
+        case "think":
+            steps = [(0, ["type": "request", "text": "What's a good way to learn Swift in a month?", "source": "typed"]),
+                     (0.1, ["type": "status", "state": "thinking"]),
+                     (1.4, ["type": "tool", "phase": "start", "name": "read_webpage", "args": [:], "risk": 0]),
+                     (2.6, ["type": "answer", "text": "Spend week one on the Swift tour and Hacking with Swift's 100 Days, build a small SwiftUI app in weeks two and three, and ship it to TestFlight in week four.", "ms": 2600, "ok": true]),
+                     (2.7, ["type": "status", "state": "idle"])]
+        case "timer":
+            steps = [(0, ["type": "timer", "label": "Tea", "seconds": 65, "ends": Date().timeIntervalSince1970 + 65])]
+        case "confirm":
+            steps = [(0, ["type": "confirm", "id": "preview", "what": "send “On my way” to Mom", "why": "it sends a message"])]
+        case "clear":
+            confirm = nil
+            steps = []
+        case "error":
+            steps = [(0, ["type": "answer", "text": "Neither Spotify nor Music is running. Open one first.", "ms": 30, "fast": true, "ok": false])]
+        case "dictate":
+            steps = [(0, ["type": "status", "state": "dictating"]),
+                     (0.6, ["type": "partial", "text": "Hey team, the launch"]),
+                     (1.2, ["type": "partial", "text": "Hey team, the launch moved to Monday."]),
+                     (1.7, ["type": "dictation", "text": "Hey team, the launch moved to Monday.", "ok": true]),
+                     (1.75, ["type": "status", "state": "idle"])]
+        default:
+            steps = []
+        }
+        for (t, e) in steps {
+            DispatchQueue.main.asyncAfter(deadline: .now() + t) { [weak self] in self?.handle(e) }
+        }
+    }
+
+    // MARK: hold to talk
+
+    /// A talk key went down: "command" (ask ONYX) or "dictate" (type into the front app).
+    func pttDown(_ mode: String) {
+        pttMode = mode
+        captionStable = ""; captionFresh = ""; status = ""
+        resultUntil = .distantPast
+        audio.stopPlayback()
+        refresh()
+        // Wait a moment before opening the mic, so a shortcut like right-Cmd+C never touches it.
+        let w = DispatchWorkItem { [weak self] in
+            guard let self, self.pttMode == mode else { return }
+            let begin = { [weak self] in
+                guard let self, self.pttMode == mode else { return }
+                self.backend?.send(["type": mode == "dictate" ? "dictate_start" : "ptt_start"])
+            }
+            if self.audio.running { begin() } else {
+                self.startAudio(echoCancel: false) { [weak self] ok in
+                    if ok { begin() } else { self?.pttMode = nil; self?.refresh() }
+                }
+            }
+        }
+        pttStartWork = w
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.12, execute: w)
+    }
+
+    func pttUp(cancel: Bool) {
+        guard let mode = pttMode else { return }
+        pttStartWork?.cancel()
+        pttMode = nil
+        if audio.running {
+            backend?.send(["type": cancel ? "ptt_cancel" : (mode == "dictate" ? "dictate_end" : "ptt_end")])
+        }
+        if !cancel && captionStable.isEmpty && captionFresh.isEmpty { status = mode == "dictate" ? "Typing…" : "" }
+        refresh()
+    }
+
 
     var stateLabel: String {
         switch state {
@@ -108,7 +363,8 @@ final class OnyxModel: ObservableObject {
 
     func toggle() { expanded ? collapse() : expand(focus: true) }
 
-    func expand(focus: Bool) {
+    func expand(focus: Bool, why: String = "") {
+        if !expanded { Log.write("expand \(why)") }
         cancelAutoCollapse()
         wantsFocus = focus
         if !expanded { expanded = true; backend?.send(["type": "panel", "open": true]) }
@@ -132,8 +388,10 @@ final class OnyxModel: ObservableObject {
     func submit() { ask(input) }
     /// Push to talk: start the echo-cancelled mic only now, then listen.
     func listen() {
+        captionStable = ""; captionFresh = ""; resultUntil = .distantPast
         if audio.running { backend?.send(["type": "listen"]); return }
         state = "listening"  // immediate feedback while the audio engine starts
+        refresh()
         startAudio { [weak self] _ in self?.backend?.send(["type": "listen"]) }
     }
     func undo() { backend?.send(["type": "undo"]) }
@@ -208,6 +466,9 @@ final class OnyxModel: ObservableObject {
             detail = str("detail")
             if state == "idle" { level = 0; scheduleAutoCollapse() } else { cancelAutoCollapse() }
             if state == "teaching" { expand(focus: false) }
+            if state == "working" && !detail.isEmpty { status = detail }
+            if state == "thinking" && status.isEmpty { status = "Thinking…" }
+            if state == "listening" && detail == "follow-up" { captionStable = ""; captionFresh = "" }
         case "ready":
             ready = true
             handsFree = e["hands_free"] as? Bool ?? true
@@ -221,13 +482,35 @@ final class OnyxModel: ObservableObject {
         case "voice":
             duplex = str("status") == "duplex"
         case "wake":
-            expand(focus: false)
+            captionStable = ""; captionFresh = ""; resultUntil = .distantPast
         case "level":
             level = e["rms"] as? Double ?? 0
         case "heard":
             heard = str("text")
+            if !heard.isEmpty { setCaption(heard) }
+        case "partial":
+            resultUntil = .distantPast
+            setCaption(str("text"))
+        case "plan":
+            status = (e["steps"] as? [String])?.first(where: { !$0.isEmpty }).map { $0 + "…" } ?? status
+        case "dictation":
+            let ok = e["ok"] as? Bool ?? false
+            showResult(ok ? str("text") : str("error"), ok: ok, icon: ok ? "text.cursor" : "", seconds: ok ? 2.2 : 4)
+        case "timer":
+            let ends = Date(timeIntervalSince1970: e["ends"] as? Double ?? Date().timeIntervalSince1970)
+            let t = LiveTimer(label: str("label"), ends: ends)
+            timers.append(t)
+            DispatchQueue.main.asyncAfter(deadline: .now() + max(0, ends.timeIntervalSinceNow)) { [weak self] in
+                guard let self, self.timers.contains(t) else { return }
+                self.timers.removeAll { $0 == t }
+                let label = t.label == "Your timer" || t.label.isEmpty ? "Your timer" : "\(t.label) timer"
+                self.showResult("\(label) is done", ok: true, icon: "bell.fill", seconds: 6)
+            }
         case "request":
-            turns.append(Turn(request: str("text"), source: str("source"), files: pendingSent))
+            if str("source") == "typed" || str("source") == "button" { setCaption(str("text")) }
+            status = ""
+            resultUntil = .distantPast
+            turns.append(Turn(request: str("text"), source: str("source") == "ptt" ? "voice" : str("source"), files: pendingSent))
             pendingSent = []
             if turns.count > 30 { turns.removeFirst(turns.count - 30) }
             errorText = ""
@@ -246,6 +529,7 @@ final class OnyxModel: ObservableObject {
                     let s = "\(v)"; return s.isEmpty ? nil : String(s.prefix(28))
                 }.joined(separator: ", ")
                 mutateCurrent { $0.tools.append(ToolChip(name: name, detail: args, risk: e["risk"] as? Int ?? 0, phase: "running")) }
+                if state != "working" { status = Self.describe(tool: name, args: e["args"] as? [String: Any] ?? [:]) }
             } else {
                 mutateCurrent { turn in
                     guard let i = turn.tools.lastIndex(where: { $0.name == name && $0.phase == "running" }) else { return }
@@ -256,18 +540,21 @@ final class OnyxModel: ObservableObject {
                 }
             }
         case "confirm":
-            confirm = ConfirmRequest(id: str("id"), what: str("what"), why: str("why"))
-            expand(focus: false)
+            confirm = ConfirmRequest(id: str("id"), what: str("what"), why: str("why"))  // shown in the island
         case "confirm_done":
             if confirm?.id == str("id") { confirm = nil }
         case "answer":
             let ms = e["ms"] as? Int ?? 0
             let steps = e["steps"] as? Int ?? 1
+            let fast = e["fast"] as? Bool ?? false
             mutateCurrent {
                 $0.answer = str("text")
                 $0.status = "done"
-                if ms > 0 { $0.footnote = String(format: "%.1fs · %d step%@", Double(ms) / 1000, steps, steps == 1 ? "" : "s") }
+                if fast { $0.footnote = "instant · \(ms) ms · no model" }
+                else if ms > 0 { $0.footnote = String(format: "%.1fs · %d step%@", Double(ms) / 1000, steps, steps == 1 ? "" : "s") }
             }
+            let badge = fast ? "⚡ \(max(1, ms)) ms" : (ms > 0 ? String(format: "%.1f s", Double(ms) / 1000) : "")
+            showResult(Self.plain(str("text")), ok: e["ok"] as? Bool ?? true, badge: badge)
         case "cancelled":
             mutateCurrent { $0.status = "stopped"; if $0.answer.isEmpty { $0.answer = "" } }
         case "barge_in":
@@ -297,10 +584,47 @@ final class OnyxModel: ObservableObject {
         case "error":
             errorText = str("message")
             mutateCurrent { if $0.status == "working" { $0.status = "error" } }
-            if !ready { state = "error"; expand(focus: false) }
+            if !ready { state = "error"; expand(focus: false) } else if !expanded { showResult(errorText, ok: false, seconds: 5) }
         default:
             break
         }
+        if !["level", "delta", "play", "mic"].contains(kind) { refresh() }
+    }
+
+    /// Short human description of a tool call for the island ("Opening Safari…").
+    static func describe(tool: String, args: [String: Any]) -> String {
+        let a = { (k: String) in (args[k] as? String) ?? "" }
+        switch tool {
+        case "open_app": return "Opening \(a("name"))…"
+        case "quit_app": return "Quitting \(a("name"))…"
+        case "open_url": return "Opening \(a("url").replacingOccurrences(of: "https://", with: ""))…"
+        case "search_web": return "Searching for \(a("query"))…"
+        case "look_at_screen", "read_screen": return "Looking at your screen…"
+        case "screen_history": return "Remembering your screen…"
+        case "type_text", "type_into_app": return "Typing…"
+        case "write_note": return "Writing the note…"
+        case "click_element": return "Clicking \(a("label"))…"
+        case "set_volume": return "Setting the volume…"
+        case "get_weather": return "Checking the weather…"
+        case "create_reminder": return "Adding the reminder…"
+        case "create_event": return "Adding it to your calendar…"
+        case "list_events": return "Checking your calendar…"
+        case "read_attachment": return "Reading your file…"
+        case "read_webpage": return "Reading the page…"
+        case "get_browser_tab": return "Checking your browser…"
+        case "now_playing": return "Checking what's playing…"
+        case "control_music": return "Controlling the music…"
+        case "remember": return "Remembering that…"
+        case "recall": return "Thinking back…"
+        default: return tool.replacingOccurrences(of: "_", with: " ").capitalized + "…"
+        }
+    }
+
+    /// Answers can contain light Markdown; the island shows plain text.
+    static func plain(_ s: String) -> String {
+        var t = s.replacingOccurrences(of: "**", with: "").replacingOccurrences(of: "`", with: "")
+        t = t.replacingOccurrences(of: "\n- ", with: "\n• ").replacingOccurrences(of: "\n* ", with: "\n• ")
+        return t.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     @Published var uploads: [String: (String, String)] = [:]  // name -> (status, summary)
@@ -312,7 +636,7 @@ final class OnyxModel: ObservableObject {
         change(&turns[turns.count - 1])
     }
 
-    private func startAudio(then done: ((Bool) -> Void)? = nil) {
+    private func startAudio(echoCancel: Bool = true, then done: ((Bool) -> Void)? = nil) {
         guard !audio.running else { done?(true); return }
         audio.onMic = { [weak self] data in
             self?.backend?.send(["type": "mic", "pcm": data.base64EncodedString()])
@@ -341,7 +665,7 @@ final class OnyxModel: ObservableObject {
                 self.footnote = "The microphone engine isn't delivering audio; using the basic mic"
             }
         }
-        audio.start { [weak self] ok in
+        audio.start(echoCancel: echoCancel) { [weak self] ok in
             guard let self else { return }
             if ok {
                 self.backend?.send(["type": "audio_ready", "aec": self.audio.echoCancelling])

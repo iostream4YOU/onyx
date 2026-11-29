@@ -80,10 +80,11 @@ def _speech(text):
 
 
 def _server():
+    _speech("check")  # skip before loading speech recognition (which may download a model) if there's no voice
     try:
         from onyx.voice.asr import Transcriber
 
-        asr = Transcriber("small.en")
+        asr = Transcriber()  # Parakeet if available, else Whisper
     except Exception:
         pytest.skip("speech recognition model not downloaded")
     buf = io.StringIO()
@@ -95,13 +96,13 @@ def _server():
     return s, buf
 
 
-def _feed(s, audio, realtime=False):
+def _feed(s, audio, realtime=False, pace=0.01):
     silence = np.zeros(16000, dtype=np.float32)
     stream = np.concatenate([silence[:4800], audio, silence])
     for i in range(0, len(stream), 1600):  # 100 ms packets, like the app sends
         s.audio.feed_mic(b64(stream[i : i + 1600]))
         if realtime:
-            time.sleep(0.01)
+            time.sleep(pace)
 
 
 def test_wake_word_request_end_to_end():
@@ -137,3 +138,43 @@ def test_barge_in_stops_onyx_mid_sentence():
     assert "spotify" in item[0].lower()  # no wake word needed when interrupting
     events = [json.loads(l) for l in buf.getvalue().splitlines()]
     assert any(e["type"] == "barge_in" and e["during"] == "speaking" for e in events)
+
+
+def test_hold_to_talk_streams_live_captions_then_sends_on_release():
+    s, buf = _server()
+    s.hands_free = False  # no wake word: the held key is what addresses ONYX
+    t = threading.Thread(target=s._duplex, daemon=True)
+    t.start()
+    s.handle({"type": "ptt_start"})
+    _feed(s, _speech("Open Safari and search for the weather in Pune."), realtime=True, pace=0.05)
+    time.sleep(0.4)  # a pause while the key is still held does not end the request
+    assert s.requests.empty()
+    s.handle({"type": "ptt_end"})
+    item = s.requests.get(timeout=30)
+    s.audio.ready = False
+    assert item[1] == "ptt" and "safari" in item[0].lower() and "weather" in item[0].lower()
+    events = [json.loads(l) for l in buf.getvalue().splitlines()]
+    partials = [e["text"] for e in events if e["type"] == "partial"]
+    assert partials, "no live captions while speaking"
+    assert any(e["type"] == "status" and e["state"] == "listening" for e in events)
+
+
+def test_dictation_types_cleaned_text_instead_of_asking(monkeypatch):
+    typed = []
+    monkeypatch.setattr("onyx.voice.dictation.insert", lambda text: typed.append(text) or "ok")
+    s, buf = _server()
+    s.hands_free = False
+    t = threading.Thread(target=s._duplex, daemon=True)
+    t.start()
+    s.handle({"type": "dictate_start"})
+    _feed(s, _speech("Um, I will be there at five, actually make that six."), realtime=True, pace=0.02)
+    s.handle({"type": "dictate_end"})
+    deadline = time.time() + 30
+    while not typed and time.time() < deadline:
+        time.sleep(0.05)
+    s.audio.ready = False
+    assert typed and "six" in typed[0].lower().replace("6", "six") and "five" not in typed[0].lower()
+    assert not typed[0].lower().startswith("um")
+    assert s.requests.empty()  # dictation never becomes a request
+    events = [json.loads(l) for l in buf.getvalue().splitlines()]
+    assert any(e["type"] == "dictation" and e["ok"] for e in events)

@@ -209,3 +209,80 @@ def get_weather(location: str = "") -> str:
             f"{d['precipitation_probability_max'][i]}% chance of rain."
         )
     return "\n".join(lines)
+
+
+# ---------------------------------------------------------------- fast-path helpers
+# Used by onyx.agent.fastpath for instant commands. Deliberately not tools: the model's
+# tool list (and its cached prompt) stays unchanged.
+
+SITE_SEARCH = {
+    "youtube": "https://www.youtube.com/results?search_query=",
+    "google": "https://www.google.com/search?q=",
+    "google images": "https://www.google.com/search?tbm=isch&q=",
+    "images": "https://www.google.com/search?tbm=isch&q=",
+    "amazon": "https://www.amazon.com/s?k=",
+    "wikipedia": "https://en.wikipedia.org/w/index.php?search=",
+    "reddit": "https://www.reddit.com/search/?q=",
+    "github": "https://github.com/search?q=",
+    "maps": "https://www.google.com/maps/search/",
+    "google maps": "https://www.google.com/maps/search/",
+    "spotify": "https://open.spotify.com/search/",
+    "x": "https://x.com/search?q=",
+    "twitter": "https://x.com/search?q=",
+    "duckduckgo": "https://duckduckgo.com/?q=",
+    "bing": "https://www.bing.com/search?q=",
+    "brave search": "https://search.brave.com/search?q=",
+    "perplexity": "https://www.perplexity.ai/search?q=",
+    "chatgpt": "https://chatgpt.com/?q=",
+}
+SITE_NAMES = {"youtube": "YouTube", "google": "Google", "google images": "Google Images", "images": "Google Images",
+              "amazon": "Amazon", "wikipedia": "Wikipedia", "reddit": "Reddit", "github": "GitHub", "maps": "Maps",
+              "google maps": "Google Maps", "spotify": "Spotify", "x": "X", "twitter": "X", "duckduckgo": "DuckDuckGo",
+              "bing": "Bing", "brave search": "Brave Search", "perplexity": "Perplexity", "chatgpt": "ChatGPT"}
+
+
+def site_search_url(site: str, query: str) -> str:
+    base = SITE_SEARCH[site.lower()]
+    q = urllib.parse.quote(query) if base.endswith("/") else urllib.parse.quote_plus(query)
+    return base + q
+
+
+def front_tab() -> tuple[str, str] | None:
+    """(browser app, URL) of the current tab in the frontmost supported browser, or None."""
+    from onyx.mac.osa import frontmost_app
+
+    try:
+        front = frontmost_app()
+    except Exception:
+        front = ""
+    order = sorted(BROWSERS, key=lambda a: a != front)
+    for app in order:
+        if find_running(app) is None:
+            continue
+        try:
+            _, _, url = applescript(BROWSERS[app], timeout=6).partition("\n")
+            return app, url.strip()
+        except MacError:
+            continue
+    return None
+
+
+def navigate_tab(app: str, url: str) -> None:
+    """Load url in the current tab of a browser (instead of opening another tab)."""
+    url = _check_url(url)
+    if app == "Safari":
+        applescript(f'tell application "Safari" to set URL of current tab of front window to {json.dumps(url)}', timeout=6)
+    else:
+        applescript(f'tell application {json.dumps(app)} to set URL of active tab of front window to {json.dumps(url)}', timeout=6)
+
+
+def youtube_results(query: str, limit: int = 5) -> list[str]:
+    """Watch URLs of the top YouTube results for a query, in page order."""
+    raw = _get(site_search_url("youtube", query), timeout=6).decode("utf-8", "ignore")
+    ids: list[str] = []
+    for vid in re.findall(r'"videoRenderer":\{"videoId":"([\w-]{11})"', raw) or re.findall(r'"videoId":"([\w-]{11})"', raw):
+        if vid not in ids:
+            ids.append(vid)
+        if len(ids) >= limit:
+            break
+    return [f"https://www.youtube.com/watch?v={v}" for v in ids]

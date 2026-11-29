@@ -44,13 +44,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         switch url.host ?? "" {
         case "open": model.expand(focus: true)
         case "close": model.collapse()
-        case "listen": model.expand(focus: false); model.listen()
+        case "listen": model.listen()
         case "ask":
             if let q = url.queryItems?.first(where: { $0.name == "q" })?.value {
-                model.expand(focus: false)
-                model.ask(q)
+                model.ask(q)  // the island shows progress and the answer; click it for the full panel
             }
         case "quit": NSApp.terminate(nil)
+        case "preview":  // development only: replay a scripted UI sequence (nothing runs)
+            guard ProcessInfo.processInfo.environment["ONYX_DEV"] == "1" else { return }
+            model.preview(url.queryItems?.first(where: { $0.name == "kind" })?.value ?? "voice")
         default: model.toggle()
         }
     }
