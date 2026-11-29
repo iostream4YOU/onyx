@@ -20,6 +20,9 @@ final class AudioIO {
     private let micSpectrum = Spectrum()
     private let outSpectrum = Spectrum()
     var shouldStream: () -> Bool = { true }
+    /// Called when the engine started but no mic audio arrived (macOS sometimes stalls a fresh engine).
+    var onStall: (() -> Void)?
+    private var tapCalls = 0
     private(set) var running = false
     private(set) var echoCancelling = false
 
@@ -42,7 +45,9 @@ final class AudioIO {
         guard !running else { return true }
         // Voice processing can fail to initialise (Core Audio -10875) depending on the audio devices.
         // Try the best configuration first and fall back step by step, logging what worked.
-        for (aec, ducking) in [(true, true), (true, false), (false, false)] {
+        // On this M2 the first voice-processing start on a fresh engine fails with -10875 and a retry
+        // succeeds, so try echo cancellation twice before falling back to a plain mic.
+        for (aec, ducking) in [(true, false), (true, false), (false, false)] {
             if attempt(aec: aec, ducking: ducking) { return true }
             teardown()
         }
@@ -88,6 +93,13 @@ final class AudioIO {
             player.play()
             running = true
             echoCancelling = aec
+            tapCalls = 0
+            let started = Date()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+                guard let self, self.running, self.tapCalls == 0 else { return }
+                Log.write("audio: no mic audio \(String(format: "%.1f", Date().timeIntervalSince(started)))s after start: stalled")
+                self.onStall?()
+            }
             Log.write("audio: running (echo cancellation \(aec), ducking control \(ducking)) in \(inFormat) out \(outFormat)")
             return true
         } catch {
@@ -112,6 +124,7 @@ final class AudioIO {
     /// Take channel 0 and resample to 16 kHz mono int16 by linear interpolation: simple and robust,
     /// where AVAudioConverter failed silently on the 5-channel voice-processing format.
     private func forward(_ buffer: AVAudioPCMBuffer) {
+        tapCalls += 1
         guard shouldStream(), let channels = buffer.floatChannelData else { return }
         let n = Int(buffer.frameLength)
         guard n > 0 else { return }
@@ -166,10 +179,14 @@ final class AudioIO {
         player.play()
     }
 
+    /// Release the microphone completely (the orange indicator goes away).
     func stop() {
         guard running else { return }
-        engine.inputNode.removeTap(onBus: 0)
-        engine.stop()
+        teardown()
         running = false
+        echoCancelling = false
+        resamplePos = 0
+        forwarded = 0
+        Log.write("audio: stopped (microphone released)")
     }
 }

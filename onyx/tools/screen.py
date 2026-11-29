@@ -3,6 +3,7 @@ answers come from the continuously updated view of the screen."""
 
 from __future__ import annotations
 
+import threading
 from typing import Literal
 
 from onyx.safety.journal import undo_handler
@@ -10,12 +11,35 @@ from onyx.tools.registry import Risk, ToolOutput, tool
 from onyx.vision.live import get_watcher
 
 
+_idle_stop: threading.Timer | None = None
+_transient = False
+
+
 def _live():
+    """Use the live view if it's on; otherwise read the screen on demand and stop again after 45 s idle,
+    so nothing keeps running in the background."""
+    global _idle_stop, _transient
     w = get_watcher()
-    w.ensure_running()
-    if not w.first_state.wait(5):
-        raise RuntimeError("The live screen view started but hasn't read anything yet. Try again in a second.")
+    if not w.running:
+        w.first_state.clear()
+        w.start()
+        _transient = True
+    if _transient:
+        if _idle_stop is not None:
+            _idle_stop.cancel()
+        _idle_stop = threading.Timer(45, _stop_transient)
+        _idle_stop.daemon = True
+        _idle_stop.start()
+    if not w.first_state.wait(6):
+        raise RuntimeError("The screen view started but hasn't read anything yet. Try again in a second.")
     return w
+
+
+def _stop_transient() -> None:
+    global _transient
+    if _transient:
+        get_watcher().stop()
+        _transient = False
 
 
 @tool(untrusted=True, max_output=4200)
@@ -37,7 +61,11 @@ def screen_history(minutes: float = 5) -> str:
     Args:
         minutes: How far back to look (up to 15).
     """
-    return _live().timeline(min(max(minutes, 0.5), 15))
+    w = get_watcher()
+    if not w.running or _transient:
+        return ("Screen history is off, so I don't remember what was on screen earlier. The user can turn on the "
+                "live view (the eye icon) to let ONYX keep a short timeline. look_at_screen still works for right now.")
+    return w.timeline(min(max(minutes, 0.5), 15))
 
 
 @tool(Risk.CHANGE)
@@ -47,8 +75,10 @@ def set_screen_watching(enabled: bool) -> ToolOutput:
     Args:
         enabled: true to watch the screen, false to stop.
     """
+    global _transient
     w = get_watcher()
-    before = w.running
+    before = w.running and not _transient
+    _transient = False
     if enabled:
         w.ensure_running()
     else:

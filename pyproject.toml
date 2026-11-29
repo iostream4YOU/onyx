@@ -24,6 +24,7 @@ dependencies = [
     "pyobjc-framework-ScreenCaptureKit",
     "pyobjc-framework-CoreMedia",
     "pyobjc-framework-libdispatch",
+    "kokoro-onnx>=0.4",
 ]
 
 [project.optional-dependencies]

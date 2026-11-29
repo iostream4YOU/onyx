@@ -89,7 +89,9 @@ def _server():
     buf = io.StringIO()
     s = Server(buf)
     s.asr = asr
+    s.hands_free = True  # the wake word is opt-in; these tests exercise it
     s.audio.ready = True
+    s.audio.aec = True
     return s, buf
 
 

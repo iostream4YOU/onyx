@@ -35,7 +35,10 @@ class Config:
     files_root: Path = field(default_factory=Path.home)
     trusted_shortcuts: list[str] = field(default_factory=lambda: _env_list("ONYX_TRUSTED_SHORTCUTS"))
     # Keep a live view of the screen while Onyx runs (needs Screen Recording permission).
-    screen_watch: bool = field(default_factory=lambda: os.environ.get("ONYX_SCREEN", "1") != "0")
+    # Continuous live view of the screen (for screen_history). Off by default to save memory and CPU;
+    # look_at_screen still works on demand. Turned on with the eye icon.
+    screen_watch: bool = field(default_factory=lambda: (os.environ["ONYX_SCREEN"] != "0") if "ONYX_SCREEN" in os.environ
+                               else bool(_setting("screen_live", False)))
 
     max_steps: int = 8
     max_tokens: int = 400

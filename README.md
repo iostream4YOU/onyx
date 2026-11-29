@@ -19,6 +19,11 @@ speech recognition and a natural neural voice all run locally. Nothing you say l
 writes a real note with exactly your words. "Open TextEdit and type…" brings the app forward, checks it really is in
 front, and only then types, so text never lands in the wrong window. "Search what I selected" uses your highlighted text.
 
+**Text-first, mic only when you ask.** ONYX starts with the microphone off. Click the mic to talk: the echo-cancelled
+mic turns on for that conversation and switches itself off a few seconds after ONYX finishes (no orange dot left
+behind). The "Onyx…" wake word is an opt-in toggle. Speech recognition and the neural voice load only when first
+needed, and the screen is read on demand unless you turn on the live view, so an 8 GB Mac stays responsive.
+
 **Talk over it, like a person.** The notch app runs Apple's voice processing (the echo cancellation FaceTime uses),
 so ONYX keeps listening while it speaks. Start talking and it stops mid-sentence and listens; talk while it's still
 thinking and it drops that request. No wake word is needed once you're in a conversation.
@@ -137,8 +142,9 @@ python3 -m venv .venv && .venv/bin/pip install -e ".[dev]"
 Click the notch, or say "Onyx" (alone, or followed by the request: "Onyx, what's on my screen?"). Type in
 the box or press the mic. Esc or a click elsewhere closes it. Shortcuts, Raycast or a keyboard shortcut can
 drive it with links: `onyx://open`, `onyx://listen`, `onyx://ask?q=...`, `onyx://close`, `onyx://quit`.
-Permissions (microphone, Screen Recording, Accessibility, Calendars) belong to the **ONYX** app. The build is
-ad-hoc signed, so rebuilding it means macOS asks again.
+Permissions (microphone, Screen Recording, Accessibility, Calendars) belong to the **ONYX** app. Run
+`macos/make_signing_cert.sh` once: it creates a local self-signed code-signing certificate, and builds signed with it
+keep their permissions across rebuilds (an ad-hoc signature changes every build, so macOS would ask again each time).
 
 The first run downloads `mlx-community/Qwen3-4B-Instruct-2507-4bit` (2.3 GB) and Whisper `small.en`.
 

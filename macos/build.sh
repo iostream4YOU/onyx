@@ -19,6 +19,14 @@ sed "s#__ONYX_ROOT__#${ESCAPED_ROOT}#" macos/Info.plist > "$APP/Contents/Info.pl
 
 if [ -f macos/AppIcon.icns ]; then cp macos/AppIcon.icns "$APP/Contents/Resources/"; fi
 
-# Ad-hoc signature so macOS can remember the permissions you grant (mic, screen, ...).
-codesign --force --sign - "$APP" >/dev/null
+# Sign with a stable local certificate if there is one, so the permissions you grant (mic, Screen
+# Recording, Accessibility) survive rebuilds. Create it once with macos/make_signing_cert.sh.
+# Without it, fall back to an ad-hoc signature (macOS then asks again after every rebuild).
+IDENTITY="${ONYX_SIGN_IDENTITY:-ONYX Local Signing}"
+if security find-identity -p codesigning 2>/dev/null | grep -q "\"$IDENTITY\""; then
+    codesign --force --sign "$IDENTITY" "$APP" >/dev/null 2>&1 && echo "Signed with \"$IDENTITY\""
+else
+    codesign --force --sign - "$APP" >/dev/null
+    echo "Ad-hoc signed (run macos/make_signing_cert.sh once to keep permissions across rebuilds)"
+fi
 echo "Built $APP"

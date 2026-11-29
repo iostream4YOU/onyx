@@ -130,7 +130,12 @@ final class OnyxModel: ObservableObject {
     }
 
     func submit() { ask(input) }
-    func listen() { backend?.send(["type": "listen"]) }
+    /// Push to talk: start the echo-cancelled mic only now, then listen.
+    func listen() {
+        if audio.running { backend?.send(["type": "listen"]); return }
+        state = "listening"  // immediate feedback while the audio engine starts
+        startAudio { [weak self] _ in self?.backend?.send(["type": "listen"]) }
+    }
     func undo() { backend?.send(["type": "undo"]) }
     func stopSpeaking() { audio.stopPlayback(); backend?.send(["type": "stop"]) }
     func teach(_ on: Bool) { backend?.send(["type": on ? "teach_start" : "teach_stop"]) }
@@ -211,8 +216,8 @@ final class OnyxModel: ObservableObject {
             let screen = str("screen")
             screenOn = screen == "live"
             stats = "\(str("model")) · \(e["tools"] as? Int ?? 0) tools · on-device"
-            footnote = screenOn ? "" : "Screen: \(screen)"
-            startAudio()
+            footnote = ""
+            if handsFree { startAudio() }  // otherwise the mic stays off until you click it
         case "voice":
             duplex = str("status") == "duplex"
         case "wake":
@@ -273,8 +278,17 @@ final class OnyxModel: ObservableObject {
             }
         case "stop_audio":
             audio.stopPlayback()
+        case "mic_restart":  // the engine asked for fresh audio (e.g. it stalled): restart and listen
+            audio.stop()
+            startAudio { [weak self] _ in self?.backend?.send(["type": "listen"]) }
+        case "mic_off":  // the conversation you started is over: release the microphone
+            audio.stop()
+            micBands = Array(repeating: 0, count: micBands.count)
+            outBands = Array(repeating: 0, count: outBands.count)
+            backend?.send(["type": "audio_stopped"])
         case "settings":
             handsFree = e["hands_free"] as? Bool ?? handsFree
+            if handsFree && !audio.running { startAudio() }
             speak = e["speak"] as? Bool ?? speak
             screenOn = e["screen"] as? Bool ?? screenOn
             learning = e["learning"] as? Bool ?? learning
@@ -291,14 +305,15 @@ final class OnyxModel: ObservableObject {
 
     @Published var uploads: [String: (String, String)] = [:]  // name -> (status, summary)
     private var pendingSent: [String] = []
+    private var stallRestarts = 0
 
     private func mutateCurrent(_ change: (inout Turn) -> Void) {
         guard !turns.isEmpty else { return }
         change(&turns[turns.count - 1])
     }
 
-    private func startAudio() {
-        guard !audio.running else { return }
+    private func startAudio(then done: ((Bool) -> Void)? = nil) {
+        guard !audio.running else { done?(true); return }
         audio.onMic = { [weak self] data in
             self?.backend?.send(["type": "mic", "pcm": data.base64EncodedString()])
         }
@@ -314,13 +329,27 @@ final class OnyxModel: ObservableObject {
         audio.onPlayed = { [weak self] id in
             self?.backend?.send(["type": "played", "id": id])
         }
+        audio.onStall = { [weak self] in
+            guard let self else { return }
+            self.stallRestarts += 1
+            self.audio.stop()
+            if self.stallRestarts <= 2 {
+                Log.write("audio: restarting the stalled engine (\(self.stallRestarts)/2)")
+                self.audio.start { _ in }
+            } else {
+                self.backend?.send(["type": "audio_failed"])
+                self.footnote = "The microphone engine isn't delivering audio; using the basic mic"
+            }
+        }
         audio.start { [weak self] ok in
             guard let self else { return }
             if ok {
                 self.backend?.send(["type": "audio_ready", "aec": self.audio.echoCancelling])
             } else {
+                self.backend?.send(["type": "audio_failed"])
                 self.footnote = "Microphone off: allow ONYX in Privacy & Security > Microphone"
             }
+            done?(ok)
         }
     }
 
