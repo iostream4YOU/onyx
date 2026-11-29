@@ -405,6 +405,41 @@ def cmd_doctor(args) -> None:
     console.print(t)
 
 
+def cmd_learn(args) -> None:
+    """Self-learning: practise, fine-tune on-device, keep the result only if it scores better."""
+    import json as _json
+
+    from onyx import settings
+    from onyx.learn import pipeline
+
+    latest = pipeline.learn_dir() / "latest.json"
+    if args.rollback:
+        settings.save("adapter", "")
+        console.print("Rolled back to the base model. Restart ONYX (onyx app) to apply.")
+        return
+    if args.status:
+        if not latest.exists():
+            console.print("[dim]No self-learning run yet. Start one with [bold]onyx learn[/] (about 30-40 minutes).[/]")
+            return
+        r = _json.loads(latest.read_text())
+        b, a = r["before"], r["after"]
+        t = Table(title=f"Self-learning run {r['started']} · {'ADOPTED' if r['adopted'] else 'not adopted'}")
+        for col in ("", "before", "after"):
+            t.add_column(col, justify="right")
+        t.add_row("OnyxBench", f"{b['passed']}/{b['total']}", f"{a['passed']}/{a['total']}")
+        t.add_row("OnyxBench-Hard (held out)", f"{b['hard_passed']}/{b['hard_total']}", f"{a['hard_passed']}/{a['hard_total']}")
+        t.add_row("steps per task", f"{b['mean_steps']:.2f}", f"{a['mean_steps']:.2f}")
+        t.add_row("tokens per task", f"{b['mean_tokens']:.0f}", f"{a['mean_tokens']:.0f}")
+        t.add_row("grounding corrections", str(b["regrounded"]), str(a["regrounded"]))
+        t.add_row("median request (ms)", f"{b['p50_ms']:.0f}", f"{a['p50_ms']:.0f}")
+        console.print(t)
+        console.print(f"Verdict: {r['verdict']} · dataset {r['dataset']} · training {r.get('training', {})}")
+        return
+    console.print("[bold]Self-learning[/]: practice, fine-tune on this Mac, keep the result only if it's better. "
+                  "Quit the notch app first so there's memory for training.")
+    pipeline.run(practice=args.practice, iters=args.iters, adopt=not args.no_adopt, log=console.print)
+
+
 SAMPLE = "Hi, I'm Onyx. Your design review starts at 3 PM, and I've set a ten minute timer for the pasta."
 
 
@@ -488,6 +523,12 @@ def main(argv: list[str] | None = None) -> None:
     vo.add_argument("name", nargs="?")
     vo.add_argument("--play", action="store_true")
     vo.add_argument("--set", action="store_true")
+    le = sub.add_parser("learn", help="self-learning: practise, fine-tune on-device, adopt only if better")
+    le.add_argument("--practice", type=int, default=120, help="number of practice tasks")
+    le.add_argument("--iters", type=int, default=150, help="training steps")
+    le.add_argument("--no-adopt", action="store_true", help="train and evaluate, but don't switch to the new adapter")
+    le.add_argument("--status", action="store_true", help="show the last run's before/after numbers")
+    le.add_argument("--rollback", action="store_true", help="go back to the base model")
     sub.add_parser("doctor", help="check models and macOS permissions")
     sub.add_parser("undo", help="undo the last change Onyx made")
     lg = sub.add_parser("log", help="show the action log")
@@ -503,7 +544,7 @@ def main(argv: list[str] | None = None) -> None:
     get_config()
     {
         None: cmd_chat, "chat": cmd_chat, "voice": cmd_voice, "ask": cmd_ask, "doctor": cmd_doctor, "undo": cmd_undo,
-        "log": cmd_log, "memory": cmd_memory, "stats": cmd_stats, "tools": cmd_tools, "bench": cmd_bench, "app": cmd_app, "voices": cmd_voices,
+        "log": cmd_log, "memory": cmd_memory, "stats": cmd_stats, "tools": cmd_tools, "bench": cmd_bench, "app": cmd_app, "voices": cmd_voices, "learn": cmd_learn,
     }[args.cmd](args if args.cmd else argparse.Namespace(speak=False, no_screen=False))
 
 

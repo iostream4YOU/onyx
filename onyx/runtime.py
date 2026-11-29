@@ -41,3 +41,9 @@ def attachments():
 
         _attachments = AttachmentStore()
     return _attachments
+
+
+def reset() -> None:
+    """Forget overridden services (used after sandboxed benchmark runs)."""
+    global _memory, _journal, _attachments
+    _memory = _journal = _attachments = None

@@ -314,6 +314,10 @@ class Server:
         self.send("answer", text=result.text, ms=round(result.total_ms), steps=result.steps,
                   ttft=round(result.llm[0].ttft_ms) if result.llm else 0)
         write_trace(text, result, {"mode": f"notch-{source}"})
+        if self.learning and self.agent._turns:  # keep clean successes to learn from (stays on this Mac)
+            from onyx.learn.pipeline import record_real_turn
+
+            record_real_turn(self.agent.system_messages() + self.agent._turns[-1]["messages"], result)
         if sp and sp.speaking:
             self.set_state("speaking")
             sp.wait(120)

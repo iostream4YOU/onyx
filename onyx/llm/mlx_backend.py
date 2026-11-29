@@ -26,16 +26,17 @@ def _common_prefix(a: list[int], b: list[int]) -> int:
 
 
 class MLXModel:
-    def __init__(self, repo: str, max_tokens: int = 400, temperature: float = 0.3) -> None:
+    def __init__(self, repo: str, max_tokens: int = 400, temperature: float = 0.3, adapter_path: str | None = None) -> None:
         import mlx.core as mx
         from mlx_lm import load
         from mlx_lm.models.cache import make_prompt_cache
         from mlx_lm.sample_utils import make_sampler
 
         self._mx = mx
-        self.name = repo
+        self.name = repo + (f"+{adapter_path}" if adapter_path else "")
+        self.adapter_path = adapter_path
         self.max_tokens = max_tokens
-        self.model, self.tokenizer = load(repo)
+        self.model, self.tokenizer = load(repo, adapter_path=adapter_path)
         self._make_cache = lambda: make_prompt_cache(self.model)
         self.cache = self._make_cache()
         self.cached_tokens: list[int] = []

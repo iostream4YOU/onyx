@@ -96,6 +96,15 @@ MOCKS = {
 
 
 def run_task(llm, task: Task, base: Config) -> dict:
+    """Run one task in a throwaway sandbox, then restore the real settings and services."""
+    try:
+        return _run_task(llm, task, base)
+    finally:
+        set_config(base)
+        runtime.reset()
+
+
+def _run_task(llm, task: Task, base: Config) -> dict:
     with tempfile.TemporaryDirectory(prefix="onyxbench-") as tmp:
         sandbox = Path(tmp) / "home"
         sandbox.mkdir()
@@ -142,7 +151,10 @@ def run_task(llm, task: Task, base: Config) -> dict:
             "ttft_ms": [t.llm[0].ttft_ms for t in turns if t.llm],
             "steps": [t.steps for t in turns],
             "gen_tps": [s.gen_tps for t in turns for s in t.llm if s.gen_tps],
+            "gen_tokens": sum(s.gen_tokens for t in turns for s in t.llm),
             "error": error,
+            # The full conversation, for self-learning (training on successful attempts).
+            "messages": agent.system_messages() + agent.history,
         }
 
 
@@ -228,7 +240,8 @@ def main(args) -> None:
     out = Path(getattr(args, "out", "bench/results"))
     out.mkdir(parents=True, exist_ok=True)
     stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
-    (out / f"{stamp}.json").write_text(json.dumps({"meta": meta, "results": results}, indent=1, default=str))
+    slim = [{k: v for k, v in r.items() if k != "messages"} for r in results]
+    (out / f"{stamp}.json").write_text(json.dumps({"meta": meta, "results": slim}, indent=1, default=str))
     report = summarize(results, meta)
     (out / f"{stamp}.md").write_text(report)
     (out / "latest.md").write_text(report)

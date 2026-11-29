@@ -73,7 +73,10 @@ def build_agent(confirm: ConfirmFn, cfg: Config | None = None, llm=None) -> Agen
     if llm is None:
         from onyx.llm.mlx_backend import MLXModel
 
-        llm = MLXModel(cfg.model, max_tokens=cfg.max_tokens, temperature=cfg.temperature)
+        from pathlib import Path
+
+        adapter = cfg.adapter if cfg.adapter and Path(cfg.adapter).exists() else None
+        llm = MLXModel(cfg.model, max_tokens=cfg.max_tokens, temperature=cfg.temperature, adapter_path=adapter)
     return Agent(
         llm,
         load_all(),
