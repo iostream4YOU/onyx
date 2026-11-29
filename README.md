@@ -84,6 +84,26 @@ It's built to be trusted, not just to demo well:
 Latency varies between runs with memory pressure. On 8 GB, swap use from other apps moved the median first
 token between about 220 and 370 ms.
 
+### Self-learning result (one on-device run)
+
+ONYX practised 140 generated tasks (134 kept by rejection sampling), trained a LoRA adapter on this 8 GB M2
+(100 steps, peak 4.85 GB) and was then compared with the base model **greedily (temperature 0) on the same 77
+held-out tasks**, so the difference isn't sampling luck:
+
+| | Base model | After self-learning |
+|---|---|---|
+| OnyxBench (57, held out) | 56 | 56 |
+| **OnyxBench-Hard (20 indirect requests, held out)** | **14** | **17** |
+| Grounding-check corrections needed | 8 | 6 |
+| Generated tokens per task | 60 | 57 |
+| Median request | 3.26 s | 3.66 s |
+
+Newly solved, never trained on: "drop a note: wifi password is on the fridge", "what does that thing in my
+terminal mean?", "which gate did they mention in that email a bit ago?". The adapter costs ~0.4 s per request
+(unfused LoRA layers). Fusing it into the weights is the next step. Skills the model never got right in practice
+("keep in mind that…", "ping me in N hours") didn't improve: rejection sampling can only reinforce what the model
+can already do sometimes.
+
 **Be honest about the benchmark.** I wrote these tasks and iterated on the prompt and the agent against them,
 so they're development-set numbers, not a held-out evaluation. Two things the iteration taught me:
 
@@ -251,6 +271,7 @@ Environment variables: `ONYX_MODEL`, `ONYX_ASR_MODEL`, `ONYX_VOICE`, `ONYX_HOME_
 - Dedicated wake-word model and echo cancellation, for full-duplex barge-in
 - Neural TTS (Kokoro via MLX) as an option over the system voice
 - Run the benchmark against real apps inside macOS VMs (Tart) instead of mocks, plus a held-out task set
+- Fuse the self-learned adapter into the weights (no latency cost), and run self-learning automatically overnight while charging
 - Optional small vision-language model for describing images and video on screen (text-only today), memory permitting
 
 ## License
