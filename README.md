@@ -19,6 +19,22 @@ speech recognition and a natural neural voice all run locally. Nothing you say l
 writes a real note with exactly your words. "Open TextEdit and type…" brings the app forward, checks it really is in
 front, and only then types, so text never lands in the wrong window. "Search what I selected" uses your highlighted text.
 
+**Talk over it, like a person.** The notch app runs Apple's voice processing (the echo cancellation FaceTime uses),
+so ONYX keeps listening while it speaks. Start talking and it stops mid-sentence and listens; talk while it's still
+thinking and it drops that request. No wake word is needed once you're in a conversation.
+
+**It reads your files.** Press **+**, drop a file onto the notch or paste an image: PDFs (including scanned pages,
+read with on-device OCR), photos and screenshots (text, scene, faces, QR codes) and Word/RTF documents. Long PDFs
+are searched with BM25 so the right pages reach the model, and answers quote the page.
+
+**Teach it once.** "Onyx, watch me", do a task, "Onyx, done". ONYX records the *controls* you used (through the
+Accessibility tree, not screen coordinates), turns what you typed into fill-in parameters, and replays it on request,
+stopping clearly if anything doesn't match. Password fields are never recorded.
+
+**It learns, safely.** `onyx learn` has ONYX practise on generated tasks, keep only the attempts that passed first
+try, fine-tune itself with LoRA on your Mac, and adopt the new version **only if it scores better on 77 tasks it never
+trained on**. A custom prefix-cached trainer makes that fit in 8 GB (details below).
+
 **It sees your screen live.** A ScreenCaptureKit stream stays open while Onyx runs. macOS hands over a
 frame only when something changes, and Onyx reads the text in memory with Apple's on-device Vision
 framework. No screenshots are taken and nothing is written to disk. Each line is matched to the window it
@@ -58,10 +74,12 @@ It's built to be trusted, not just to demo well:
 | First token, p50 / p95 | 329 ms / 577 ms on the latest run (218–366 ms median across runs, depending on memory pressure) |
 | Whole request incl. tool calls, p50 / p95 | 3.9 s / 8.4 s latest (2.8–4.2 s median across runs) |
 | Live screen view | stream ready in 1.0 s, full-screen text read in 140–234 ms, answers from memory in **0.3 ms** |
-| Cold start (prompt + 50 tool schemas) | **27.6 s → 1.1 s** with the on-disk KV cache |
+| Cold start (prompt + 57 tool schemas) | **27.6 s → 1.1 s** with the on-disk KV cache |
 | Prompt tokens reused from cache per turn | ~98% (e.g. 4,372 of 4,430) |
 | Neural voice (Kokoro-82M, CPU) | ~4x faster than real time; speech starts ~0.6 s after the first sentence |
-| Unit tests | 73, no model needed (incl. the app protocol, speech pipeline and app actions) |
+| Speech to text | Whisper small.en on the Metal GPU: 0.8 s for a 6 s sentence (1.8x faster than CPU) |
+| Self-learning training | prefix-cached LoRA, peak **4.4 GB** with the full 6,197-token tool context |
+| Unit tests | 95 (incl. real-speech barge-in, scanned-PDF OCR, teach-mode replay, the eval gate) |
 
 Latency varies between runs with memory pressure. On 8 GB, swap use from other apps moved the median first
 token between about 220 and 370 ms.
@@ -104,6 +122,11 @@ ad-hoc signed, so rebuilding it means macOS asks again.
 
 The first run downloads `mlx-community/Qwen3-4B-Instruct-2507-4bit` (2.3 GB) and Whisper `small.en`.
 
+Attach files: **+** in the notch, drag onto the notch, ⌘V an image, or `onyx ask --attach scan.pdf "what's the total?"`.
+Teach: "Onyx, watch me" (or the record button), do the task, "Onyx, done"; then "Onyx, run post standup".
+Self-learning: quit the notch app, then `onyx learn` (about 40 minutes); `onyx learn --status` shows before/after,
+`onyx learn --rollback` returns to the base model. Turn on the brain icon to let ONYX learn from your own requests.
+
 Choose a voice: `onyx voices --play` to hear them all, then `onyx voices bm_george --set`.
 
 Other commands: `onyx ask "set a timer for 10 minutes"` (one-shot, good for a hotkey via Shortcuts),
@@ -127,7 +150,7 @@ Things to try:
         (noise-adaptive, pre-roll)       │            │
                                          ▼            │
                      ┌──────────────── agent loop ────┴──────────────────────────────┐
-                     │ static system prompt + 50 tool schemas  ◄── KV cache on disk   │
+                     │ static system prompt + 57 tool schemas  ◄── KV cache on disk   │
                      │ per-turn [context]: time, front app, relevant memories        │
                      │ Qwen3-4B on MLX ──► parse tool calls (tolerant) ──► repair args│
                      │        ▲                                            │          │
@@ -150,6 +173,11 @@ Things to try:
 | Cold start would still pay that prefill once per launch | The prefix KV cache is **saved to disk**, keyed by a hash of the model and exact tokens, and loaded on launch. A two-token warm-up decode compiles Metal kernels before the first real request. |
 | Voice feels slow if speech waits for the whole reply | Tokens stream through a filter that hides tool-call markup, then a sentence splitter, so the **first sentence is spoken while the rest is still generating**. Enter cuts speech off instantly (barge-in). |
 | A Siri-style UI without a full-screen window, a Dock icon, or blocking clicks | **Native SwiftUI notch app.** A borderless, non-activating panel above the menu bar, sized from the notch's real geometry (`safeAreaInsets`, `auxiliaryTopLeft/RightArea`). Closed, the window is notch-sized and ignores the mouse; a global click monitor opens it. Opening resizes the window *after* the state change (on the next run-loop turn; resizing inside `@Published`'s willSet made SwiftUI lay out the stale state, a real bug I hit). The Python engine runs as a child process speaking JSON lines, so the UI never blocks on the model, and macOS attributes permissions to ONYX itself. |
+| A voice assistant you can't interrupt feels like a walkie-talkie | **Full duplex.** AVAudioEngine with voice processing (AEC) in the Swift app; ONYX's speech plays through the same engine so the canceller can subtract it. The cleaned mic streams to the engine (16 kHz, JSON lines). Silero VAD with a sliding vote (6 of 9 windows while speaking, 3 of 5 otherwise) detects barge-in; speech stops within one 50 ms block and an in-flight generation is cancelled with KV-cache bookkeeping kept exact. Tested end to end with Kokoro-generated speech. |
+| Scanned PDFs have no text layer | Pages with under 40 characters of text are rendered at 2x with CGPDF and read with Vision OCR. Long documents are chunked per page and retrieved with BM25; a prefetch rule reads the relevant part before the model starts, so a 4B model never forgets to open the file. |
+| Recorded macros break when windows move | **Teach mode records controls, not pixels.** A listen-only CGEventTap plus AXUIElementCopyElementAtPosition stores role + label; replay searches the app's AX tree for them and aborts with the failing step otherwise. Typed text becomes parameters named after the field. Secure text fields and password managers are skipped. |
+| Fine-tuning with a 6k-token tool context doesn't fit in 8 GB | **Prefix-cached LoRA.** The shared system prompt and tool schemas are run once into a KV cache; each example backpropagates only through its ~90-token suffix. Peak 4.4 GB; mlx-lm's stock trainer OOMs. Training sequences are built exactly as inference renders them: the chat template otherwise inserts an empty `<think>` block before the target reply (loss 11.9 instead of 0.15), which would have taught the model to emit think tags. |
+| Self-improvement can quietly make a model worse | **Eval gate.** Practice tasks never overlap OnyxBench or the held-out OnyxBench-Hard; only first-try passes are kept (rejection sampling). A new adapter is adopted only if no task regresses *and* something improves. |
 | Small models answer without acting (refuse, promise, or invent live facts) | **Grounding check.** If a final reply gives up ("I can't see…"), promises an action ("I'll send…") or states facts about the Mac ("your clipboard…") and no tool ran, the draft is retracted (speech stops mid-sentence). If the request points at a read-only tool (clipboard, screen, screen history, calendar, music, status), the agent runs it; otherwise the model gets one corrective nudge. Tools that change something are never run automatically. |
 | Small models produce messy tool calls | Tolerant parser (missing tags, single quotes, trailing commas, stringified args, bare JSON) and argument coercion (`"30"` → 30, `"yes"` → true). Unknown tool names get a "did you mean". Errors go back to the model so it can correct itself. |
 | Small models are bad at date arithmetic | Tools accept ISO *or* phrases ("monday at 10am", "in 2 hours"), and a deterministic parser does the math against the real clock. |
@@ -176,8 +204,11 @@ onyx/
   llm/         mlx_backend.py (MLX + KV-cache reuse + disk cache), fake.py (scripted model for tests)
   safety/      policy.py (risk + taint rules), journal.py (audit log + undo)
   tools/       one module per area; @tool turns typed Python functions into schemas
-  voice/       mic.py (endpointing), asr.py (Whisper + wake word), tts.py (pipelined speech, barge-in),
+  voice/       mic.py (endpointing), asr.py (Whisper + wake word), tts.py (pipelined speech), vad.py (Silero), bridge.py (app audio),
                neural_tts.py (Kokoro-82M), speech_text.py ("17:00" -> "5 PM")
+  documents/   ingest.py (PDF text + OCR, image understanding), store.py (BM25 retrieval)
+  teach/       recorder.py (event tap + AX), skills.py (parameterised skills), replay.py
+  learn/       tasks.py (practice + OnyxBench-Hard), pipeline.py (self-play, eval gate), lora.py (prefix-cached LoRA)
   vision/      live.py (ScreenCaptureKit stream + timeline), ocr.py (Apple Vision), layout.py (text -> windows)
   memory/      SQLite FTS5 long-term memory
   bench/       OnyxBench tasks + runner
@@ -199,7 +230,8 @@ Results are written to `bench/results/` (`latest.md` is the summary).
 
 macOS asks the first time each is needed. `onyx doctor` shows the status of each.
 
-- **Microphone**: voice mode
+- **Microphone**: voice, wake word and barge-in (echo-cancelled through the app)
+- **Input Monitoring + Accessibility**: teach mode (watching your clicks and typing, only while recording)
 - **Accessibility**: `read_screen`, `click_element`, `type_text`, `press_keys`
 - **Calendars / Reminders**: EventKit tools
 - **Automation**: per app (System Events for dark mode, Messages, Spotify, browsers)
@@ -215,8 +247,6 @@ Environment variables: `ONYX_MODEL`, `ONYX_ASR_MODEL`, `ONYX_VOICE`, `ONYX_HOME_
 
 ## Roadmap
 
-- Fine-tune: record real tool-use runs from `onyx` sessions and LoRA-fine-tune the 4B model on-device with MLX,
-  then compare on OnyxBench
 - Global push-to-talk hotkey for the notch app; launch at login
 - Dedicated wake-word model and echo cancellation, for full-duplex barge-in
 - Neural TTS (Kokoro via MLX) as an option over the system voice
