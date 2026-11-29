@@ -309,7 +309,7 @@ struct TraceRing: View {
             .shadow(color: color.opacity(0.9), radius: 6)
             .opacity(opacity.wrappedValue)
             .allowsHitTesting(false)
-            .onChange(of: tick) { _ in
+            .onChange(of: tick) {
                 progress.wrappedValue = 0
                 opacity.wrappedValue = 1
                 withAnimation(.easeInOut(duration: 0.85)) { progress.wrappedValue = 1.4 }

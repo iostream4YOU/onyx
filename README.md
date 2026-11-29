@@ -105,12 +105,14 @@ It's built to be trusted, not just to demo well:
 | Neural voice (Kokoro-82M, CPU) | ~4x faster than real time; speech starts ~0.6 s after the first sentence |
 | Instant commands (no model) | parse < 1 ms; request to answer **~50 ms** (e.g. "what time is it" 47 ms, a YouTube search in Brave 41 ms in-engine) |
 | Speech to text | **Parakeet TDT 0.6B v3** (int8, CPU): 53 ms for 1.5 s of speech, 152 ms for 7 s. Whisper small.en on the GPU: 637–764 ms for the same clips |
+| Live check on the real app | **33/33**: every instant command (volume and brightness units, follow-ups, mute, dark mode, apps, songs, timers, alarms) plus screen, weather, calendar, memory and math through the model |
+| Idle footprint | app 1.1% CPU / 36 MB, engine 0.1% CPU / 38 MB |
 | Engine memory while idle | **3.4 GB → 37 MB**: the model loads on demand (**3.7 s** cold on a loaded 8 GB Mac, from the local copy without asking the Hub; started while you're still talking) and unloads after 5 idle minutes |
 | App start to ready | ~7 s → **1.2 s** (nothing heavy loads at launch) |
 | Prompt cache (6.2k tokens) | **945 MB → 504 MB** with an 8-bit KV cache (first token 86 → 95 ms warm, decode 24 → ~21 tok/s; greedy OnyxBench 56/57 unchanged, Hard 17 → 16 of 20) |
 | Model after idle on 8 GB | macOS compresses the idle model (2.9 of 3.9 GB measured): first token **17–25 s** cold → **1.6 s** with warm-up on intent |
 | Self-learning training | prefix-cached LoRA, peak **4.4 GB** with the full 6,197-token tool context |
-| Unit tests | 188 (incl. real-speech barge-in, hold-to-talk with live captions, dictation cleanup, scanned-PDF OCR, teach-mode replay, the eval gate) |
+| Unit tests | 190 (incl. real-speech barge-in, hold-to-talk with live captions, dictation cleanup, scanned-PDF OCR, teach-mode replay, the eval gate) |
 
 Latency varies between runs with memory pressure. On 8 GB, swap use from other apps moved the median first
 token between about 220 and 370 ms.
@@ -165,8 +167,13 @@ python3 -m venv .venv && .venv/bin/pip install -e ".[dev]"
 .venv/bin/onyx app            # builds build/Onyx.app the first time, then puts ONYX in your notch
 ```
 
-Click the notch, or say "Onyx" (alone, or followed by the request: "Onyx, what's on my screen?"). Type in
-the box or press the mic. Esc or a click elsewhere closes it. Shortcuts, Raycast or a keyboard shortcut can
+Or double-click `build/Onyx.app` (drag it to the Dock if you like). ONYX is running when two little eyes sit
+under the camera, and a matching icon (a pill with eyes) is in the menu bar. **Quit** from that menu bar icon
+(it also has Open ONYX, Talk, Speak Replies, Listen for "Onyx", See My Screen Live, **Open at Login** and Undo),
+or with `open onyx://quit`. Keep the project folder in place: the app runs its engine from there.
+
+Hold right ⌘ and talk, hold right ⌥ to dictate, tap right ⌘ or click the notch to open the panel, or say "Onyx"
+(alone, or followed by the request: "Onyx, what's on my screen?"). Esc or a click elsewhere closes the panel. Shortcuts, Raycast or a keyboard shortcut can
 drive it with links: `onyx://open`, `onyx://listen`, `onyx://ask?q=...`, `onyx://close`, `onyx://quit`.
 Permissions (microphone, Screen Recording, Accessibility, Calendars) belong to the **ONYX** app. Run
 `macos/make_signing_cert.sh` once: it creates a local self-signed code-signing certificate, and builds signed with it
@@ -181,13 +188,18 @@ Self-learning: quit the notch app, then `onyx learn` (about 40 minutes); `onyx l
 
 Choose a voice: `onyx voices --play` to hear them all, then `onyx voices bm_george --set`.
 
+Live check (with ONYX running): `.venv/bin/python scripts/live_check.py [--model]` drives the real app through
+`onyx://ask` and verifies the effect on the Mac (volume and brightness levels, apps opening and quitting, Music
+playing, alarms ringing), then restores your settings.
+
 Other commands: `onyx ask "set a timer for 10 minutes"` (one-shot, good for a hotkey via Shortcuts),
 `onyx undo`, `onyx log` (action audit log), `onyx memory`, `onyx stats` (latency from real use),
 `onyx tools`, `onyx bench`.
 
 Things to try:
 
-> open notes · set the volume to 30 · what's on my calendar tomorrow? · remind me to call mom tomorrow at 5pm ·
+> open notes · set the volume to 30 · increase the brightness by 2 units · max it out · a bit more · mute ·
+> play Blinding Lights on Apple Music · what's playing? · set an alarm for 7 am · snooze · cancel my alarms · what's on my calendar tomorrow? · remind me to call mom tomorrow at 5pm ·
 > move the newest PDF in downloads to documents · undo that · what's the weather in Pune? ·
 > search the best ramen in Tokyo on Brave · open Notes and type buy milk and call mom ·
 > open TextEdit and type hello · search what I selected ·

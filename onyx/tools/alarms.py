@@ -159,7 +159,7 @@ def _say_time(at: dt.datetime, now: dt.datetime | None = None) -> str:
     return f"{at:%-I:%M %p} {day}"
 
 
-@tool(Risk.CHANGE)
+@tool(Risk.CHANGE, hidden=True)
 def set_alarm(time: str, label: str = "Alarm") -> ToolOutput:
     """Set an alarm that rings (sound and a card in the notch, with Snooze and Stop).
 
@@ -173,14 +173,14 @@ def set_alarm(time: str, label: str = "Alarm") -> ToolOutput:
                       summary=f"Alarm {at:%H:%M}")
 
 
-@tool(Risk.CHANGE)
+@tool(Risk.CHANGE, hidden=True)
 def cancel_alarms() -> str:
     """Cancel all upcoming alarms."""
     n = ALARMS.cancel()
     return f"Cancelled {n} alarm{'s' if n != 1 else ''}." if n else "There are no alarms set."
 
 
-@tool()
+@tool(hidden=True)
 def list_alarms() -> str:
     """List the alarms that are set."""
     items = ALARMS.upcoming()

@@ -117,7 +117,7 @@ def _now_playing_name() -> str:
         return ""
 
 
-@tool(Risk.CHANGE)
+@tool(Risk.CHANGE, hidden=True)
 def play_song(query: str) -> str:
     """Play a song in Apple Music by name, e.g. "Blinding Lights", "Kesariya by Arijit Singh". Opens Music if needed.
 

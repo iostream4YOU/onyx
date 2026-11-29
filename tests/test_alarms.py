@@ -47,3 +47,12 @@ def test_snooze_rings_again_later(sandbox, monkeypatch):
     at = a.snooze(9)
     assert abs((at - dt.datetime.now()).total_seconds() - 540) < 5 and len(a.upcoming()) == 1
     a.cancel()
+
+
+def test_snooze_with_nothing_ringing_does_not_create_an_alarm(sandbox):
+    from onyx.agent import fastpath
+    from onyx.tools.alarms import ALARMS
+
+    before = len(ALARMS.upcoming())
+    step = fastpath.parse("snooze").steps[0]
+    assert step.action({}) == "No alarm is ringing." and len(ALARMS.upcoming()) == before

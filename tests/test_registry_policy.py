@@ -59,3 +59,14 @@ def test_policy_rules():
     assert ev("click_element", {"label": "Downloads"}) == Decision.ALLOW
     assert ev("press_keys", {"keys": "return"}) == Decision.CONFIRM
     assert ev("run_shortcut", {"name": "Unknown thing"}) == Decision.CONFIRM
+
+
+def test_hidden_tools_run_for_instant_commands_but_are_not_offered_to_the_model():
+    from onyx.tools import load_all
+
+    r = load_all()
+    offered = {s["function"]["name"] for s in r.schemas()}
+    for name in ("play_song", "set_alarm", "cancel_alarms", "list_alarms", "set_brightness"):
+        assert name not in offered and name not in r.names()  # the model's list is what its adapter was trained on
+        assert r.get(name) is not None                         # but instant commands can run them
+    assert len(offered) == 57

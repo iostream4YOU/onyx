@@ -55,14 +55,28 @@ def frontmost_app() -> str:
     try:
         from AppKit import NSWorkspace
 
+        _refresh_workspace()
         app = NSWorkspace.sharedWorkspace().frontmostApplication()
         return str(app.localizedName()) if app else ""
     except Exception:
         return ""
 
 
+def _refresh_workspace() -> None:
+    """NSWorkspace only learns about launched/quit apps while a run loop turns. The notch engine runs
+    one on its main thread; anything else calling from the main thread (the CLI) turns it briefly."""
+    import threading
+
+    if threading.current_thread() is threading.main_thread():
+        from Foundation import NSDate, NSRunLoop
+
+        NSRunLoop.currentRunLoop().runUntilDate_(NSDate.dateWithTimeIntervalSinceNow_(0.01))
+
+
 def running_apps() -> list:
     from AppKit import NSWorkspace
+
+    _refresh_workspace()
 
     # activationPolicy 0 = regular apps with a Dock icon
     return [a for a in NSWorkspace.sharedWorkspace().runningApplications() if a.activationPolicy() == 0]

@@ -531,11 +531,12 @@ def _alarm_clause(t: str) -> Step | None:
     if re.fullmatch(r"(?:what|which)\s+alarms?\s+(?:do i have|are set|have i set)|(?:list|show)\s+(?:me\s+)?(?:my\s+)?alarms|any alarms(?: set)?", t, re.I):
         return Step(say="", tool="list_alarms", args={})
     if re.fullmatch(r"(?:stop|turn off|silence|dismiss)\s+(?:the\s+)?(?:alarm|ringing)|i'?m up|stop ringing", t, re.I):
-        return Step(say="Alarm stopped", action=lambda a: _alarm_stop(), label="alarm")
+        return Step(say="Alarm stopped", action=lambda a: _alarm_stop(), label="alarm", use_output=True)
     m = re.fullmatch(r"snooze(?:\s+(?:it|the alarm))?(?:\s+for\s+(\d{1,2})\s*(?:minutes?|mins?))?", t, re.I)
     if m:
         minutes = int(m.group(1) or 9)
-        return Step(say=f"Snoozed for {minutes} minutes", action=lambda a, n=minutes: _alarm_snooze(n), label="alarm")
+        return Step(say=f"Snoozed for {minutes} minutes", action=lambda a, n=minutes: _alarm_snooze(n), label="alarm",
+                    use_output=True)
     return None
 
 
@@ -548,6 +549,8 @@ def _alarm_stop() -> str:
 def _alarm_snooze(minutes: int) -> str:
     from onyx.tools.alarms import ALARMS
 
+    if ALARMS.ringing is None:
+        return "No alarm is ringing."
     at = ALARMS.snooze(minutes)
     return f"Snoozed until {at:%-I:%M %p}."
 

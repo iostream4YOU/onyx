@@ -243,7 +243,7 @@ struct ExpandedView: View {
             return true
         }
         .onAppear { if model.wantsFocus { DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { focused = true } } }
-        .onChange(of: model.expanded) { open in if open && model.wantsFocus { focused = true } }
+        .onChange(of: model.expanded) { _, open in if open && model.wantsFocus { focused = true } }
     }
 }
 
@@ -387,9 +387,9 @@ struct Conversation: View {
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .onChange(of: model.current?.answer) { _ in proxy.scrollTo("end", anchor: .bottom) }
-            .onChange(of: model.turns.count) { _ in withAnimation { proxy.scrollTo("end", anchor: .bottom) } }
-            .onChange(of: model.current?.tools.count) { _ in proxy.scrollTo("end", anchor: .bottom) }
+            .onChange(of: model.current?.answer) { proxy.scrollTo("end", anchor: .bottom) }
+            .onChange(of: model.turns.count) { withAnimation { proxy.scrollTo("end", anchor: .bottom) } }
+            .onChange(of: model.current?.tools.count) { proxy.scrollTo("end", anchor: .bottom) }
         }
         .frame(maxHeight: .infinity, alignment: .top)
     }

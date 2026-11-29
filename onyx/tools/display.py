@@ -40,7 +40,7 @@ def _set_brightness(level: int) -> None:
         raise RuntimeError("I can't change the brightness of this display.")
 
 
-@tool(Risk.CHANGE)
+@tool(Risk.CHANGE, hidden=True)
 def set_brightness(level: int) -> ToolOutput:
     """Set the screen brightness of the built-in display.
 

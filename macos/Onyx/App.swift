@@ -1,8 +1,8 @@
 import AppKit
 import SwiftUI
 
-/// ONYX lives in the MacBook notch. No Dock icon, no menu bar clutter: click the notch,
-/// say "Onyx", or open a onyx:// link, and it grows out of the notch.
+/// ONYX lives in the MacBook notch. No Dock icon: click the notch, hold right ⌘, say "Onyx", or open
+/// a onyx:// link, and it grows out of the notch. A small pair of eyes in the menu bar has the menu (and Quit).
 @main
 final class AppDelegate: NSObject, NSApplicationDelegate {
     static func main() {
@@ -16,6 +16,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     let model = OnyxModel()
     var controller: NotchController!
     var backend: Backend!
+    var statusMenu: StatusMenu!
 
     func applicationWillFinishLaunching(_ notification: Notification) {
         signal(SIGPIPE, SIG_IGN)
@@ -28,6 +29,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         backend = Backend(model: model)
         model.backend = backend
         controller = NotchController(model: model)
+        statusMenu = StatusMenu(model: model)
         backend.start()
     }
 
@@ -50,6 +52,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 model.ask(q)  // the island shows progress and the answer; click it for the full panel
             }
         case "quit": NSApp.terminate(nil)
+        case "menu":  // development only: log the menu bar menu
+            guard ProcessInfo.processInfo.environment["ONYX_DEV"] == "1" else { return }
+            Log.write("menu: \(statusMenu.describe())")
         case "dev":  // development only: pass a command to the engine
             guard ProcessInfo.processInfo.environment["ONYX_DEV"] == "1" else { return }
             var cmd: [String: Any] = [:]

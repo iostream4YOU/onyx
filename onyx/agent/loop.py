@@ -352,7 +352,10 @@ class Agent:
             if not ok:
                 failure = out
                 break
-            (said.append(step.say) if step.say else outputs.append(out))
+            if step.say and not getattr(step, "use_output", False):
+                said.append(step.say)
+            else:
+                outputs.append(out)
         if failure:
             text = re.sub(r"^Error:\s*", "", failure.strip()).split("\n")[0]
         else:

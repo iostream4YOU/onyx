@@ -10,7 +10,7 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 
 swiftc -O -swift-version 5 -parse-as-library \
     -target arm64-apple-macos14.0 \
-    -framework AppKit -framework SwiftUI -framework Combine \
+    -framework AppKit -framework SwiftUI -framework Combine -framework ServiceManagement \
     macos/Onyx/*.swift -o "$APP/Contents/MacOS/Onyx"
 
 # The app finds the engine through this path (override with ONYX_ROOT).

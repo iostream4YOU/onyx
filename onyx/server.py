@@ -982,16 +982,28 @@ def main() -> None:
     out = protocol_stream()
     server = Server(out)
     threading.Thread(target=server.boot, daemon=True, name="onyx-boot").start()
-    for line in sys.stdin:  # the app closing stdin means it quit
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            server.handle(json.loads(line))
-        except json.JSONDecodeError:
-            server.send("error", message="bad command")
-        if server.quit.is_set():
-            break
+
+    def read_commands() -> None:
+        for line in sys.stdin:  # the app closing stdin means it quit
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                server.handle(json.loads(line))
+            except json.JSONDecodeError:
+                server.send("error", message="bad command")
+            if server.quit.is_set():
+                break
+        server.quit.set()
+
+    threading.Thread(target=read_commands, daemon=True, name="onyx-stdin").start()
+    # The main thread runs the Cocoa run loop. macOS delivers app launches and quits, the frontmost
+    # app and other workspace changes through it: without it NSWorkspace's lists are a snapshot
+    # from startup, and "pause the music" or "quit Calculator" would think those apps aren't running.
+    from Foundation import NSDate, NSRunLoop
+
+    while not server.quit.is_set():
+        NSRunLoop.currentRunLoop().runUntilDate_(NSDate.dateWithTimeIntervalSinceNow_(0.25))
     os._exit(0)
 
 

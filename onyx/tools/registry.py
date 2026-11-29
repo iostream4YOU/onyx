@@ -42,6 +42,9 @@ class Tool:
     max_output: int = 0  # per-tool output cap (0 = agent default)
     # Safe to run even after untrusted text entered the turn: it can't leak data to an attacker-chosen place.
     taint_safe: bool = False
+    # Run by instant commands (with the full safety pipeline) but not offered to the model, so the model's
+    # tool list stays exactly what its self-learned adapter was trained on.
+    hidden: bool = False
 
     def risk_for(self, args: dict) -> Risk:
         if self.risk_fn is None:
@@ -69,10 +72,10 @@ class ToolRegistry:
         return self._tools.get(name)
 
     def names(self) -> list[str]:
-        return list(self._tools)
+        return [n for n, t in self._tools.items() if not t.hidden]
 
     def schemas(self) -> list[dict]:
-        return [t.schema() for t in self._tools.values()]
+        return [t.schema() for t in self._tools.values() if not t.hidden]
 
     def subset(self, names: typing.Iterable[str]) -> "ToolRegistry":
         r = ToolRegistry()
@@ -104,6 +107,7 @@ def tool(
     registry: ToolRegistry | None = None,
     max_output: int = 0,
     taint_safe: bool = False,
+    hidden: bool = False,
 ):
     """Register a function as a tool. The docstring's first paragraph is the
     description; an ``Args:`` section documents parameters."""
@@ -123,6 +127,7 @@ def tool(
             group=fn.__module__.rsplit(".", 1)[-1],
             max_output=max_output,
             taint_safe=taint_safe,
+            hidden=hidden,
         )
         (registry if registry is not None else REGISTRY).add(t)
         fn.__onyx_tool__ = t
