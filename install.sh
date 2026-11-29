@@ -56,8 +56,9 @@ ok "Python $("$PY" -c 'import platform; print(platform.python_version())')"
 # 4. The engine
 bold "Installing the engine…"
 [ -d .venv ] || "$PY" -m venv .venv
-.venv/bin/python -m pip install --quiet --upgrade pip
-.venv/bin/python -m pip install --quiet -e ".[dev]"
+# PYTHONWARNINGS quiets setuptools' build-time deprecation notices (real errors still show).
+PYTHONWARNINGS=ignore .venv/bin/python -m pip install --quiet --disable-pip-version-check --upgrade pip
+PYTHONWARNINGS=ignore .venv/bin/python -m pip install --quiet --disable-pip-version-check -e ".[dev]"
 ok "Engine installed in .venv"
 
 # 5. Models (all run on this Mac; nothing you say leaves it)
