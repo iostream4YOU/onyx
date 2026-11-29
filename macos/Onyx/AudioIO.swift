@@ -15,6 +15,10 @@ final class AudioIO {
 
     var onMic: ((Data) -> Void)?
     var onPlayed: ((Int) -> Void)?
+    /// Frequency bands of the mic (you) and of what's playing (ONYX), ~30 times a second.
+    var onBands: ((_ mic: [Float]?, _ out: [Float]?) -> Void)?
+    private let micSpectrum = Spectrum()
+    private let outSpectrum = Spectrum()
     var shouldStream: () -> Bool = { true }
     private(set) var running = false
     private(set) var echoCancelling = false
@@ -36,55 +40,104 @@ final class AudioIO {
 
     private func startEngine() -> Bool {
         guard !running else { return true }
+        // Voice processing can fail to initialise (Core Audio -10875) depending on the audio devices.
+        // Try the best configuration first and fall back step by step, logging what worked.
+        for (aec, ducking) in [(true, true), (true, false), (false, false)] {
+            if attempt(aec: aec, ducking: ducking) { return true }
+            teardown()
+        }
+        return false
+    }
+
+    private func attempt(aec: Bool, ducking: Bool) -> Bool {
         let input = engine.inputNode
-        do {
-            try input.setVoiceProcessingEnabled(true)
-            echoCancelling = true
-            // Don't turn down the user's music and videos while ONYX's mic is open.
-            input.voiceProcessingOtherAudioDuckingConfiguration =
-                AVAudioVoiceProcessingOtherAudioDuckingConfiguration(enableAdvancedDucking: false, duckingLevel: .min)
-        } catch {
-            Log.write("audio: voice processing unavailable (\(error.localizedDescription)); no echo cancellation")
+        if aec {
+            do {
+                try input.setVoiceProcessingEnabled(true)
+            } catch {
+                Log.write("audio: voice processing unavailable: \(error.localizedDescription)")
+                return false
+            }
+            if ducking {
+                // Don't turn down the user's music and videos while ONYX's mic is open.
+                input.voiceProcessingOtherAudioDuckingConfiguration =
+                    AVAudioVoiceProcessingOtherAudioDuckingConfiguration(enableAdvancedDucking: false, duckingLevel: .min)
+            }
         }
         let inFormat = input.outputFormat(forBus: 0)
-        guard inFormat.sampleRate > 0, let conv = AVAudioConverter(from: inFormat, to: micFormat) else {
+        let outFormat = engine.outputNode.outputFormat(forBus: 0)
+        guard inFormat.sampleRate > 0 else {
             Log.write("audio: no usable input format \(inFormat)")
             return false
         }
-        if inFormat.channelCount > 1 { conv.channelMap = [0] }  // the processed channel
-        converter = conv
         input.installTap(onBus: 0, bufferSize: 1600, format: inFormat) { [weak self] buffer, _ in
             self?.forward(buffer)
         }
         engine.attach(player)
         engine.connect(player, to: engine.mainMixerNode, format: playFormat)
+        // ONYX's own voice, as actually played, drives the visualiser while it speaks.
+        let mixFormat = engine.mainMixerNode.outputFormat(forBus: 0)
+        engine.mainMixerNode.installTap(onBus: 0, bufferSize: 1024, format: mixFormat) { [weak self] buffer, _ in
+            guard let self, let ch = buffer.floatChannelData, buffer.frameLength > 0 else { return }
+            let bands = self.outSpectrum.bands(ch[0], count: Int(buffer.frameLength), sampleRate: mixFormat.sampleRate)
+            DispatchQueue.main.async { self.onBands?(nil, bands) }
+        }
         engine.prepare()
         do {
             try engine.start()
             player.play()
             running = true
-            Log.write("audio: running, echo cancellation \(echoCancelling), input \(inFormat)")
+            echoCancelling = aec
+            Log.write("audio: running (echo cancellation \(aec), ducking control \(ducking)) in \(inFormat) out \(outFormat)")
             return true
         } catch {
-            Log.write("audio: engine failed to start: \(error.localizedDescription)")
+            Log.write("audio: start failed (aec \(aec), ducking \(ducking)): \(error.localizedDescription) in \(inFormat) out \(outFormat)")
             return false
         }
     }
 
+    private func teardown() {
+        engine.stop()
+        engine.inputNode.removeTap(onBus: 0)
+        engine.mainMixerNode.removeTap(onBus: 0)
+        if engine.attachedNodes.contains(player) { engine.detach(player) }
+        try? engine.inputNode.setVoiceProcessingEnabled(false)
+        engine.reset()
+    }
+
+    private var forwarded = 0
+    private var resamplePos: Double = 0
+
+    /// Echo-cancelled input arrives as several channels at 48 kHz (channel 0 is the processed one).
+    /// Take channel 0 and resample to 16 kHz mono int16 by linear interpolation: simple and robust,
+    /// where AVAudioConverter failed silently on the 5-channel voice-processing format.
     private func forward(_ buffer: AVAudioPCMBuffer) {
-        guard shouldStream(), let converter else { return }
-        let capacity = AVAudioFrameCount(Double(buffer.frameLength) * micFormat.sampleRate / buffer.format.sampleRate + 64)
-        guard let out = AVAudioPCMBuffer(pcmFormat: micFormat, frameCapacity: capacity) else { return }
-        var supplied = false
-        var error: NSError?
-        converter.convert(to: out, error: &error) { _, status in
-            if supplied { status.pointee = .noDataNow; return nil }
-            supplied = true
-            status.pointee = .haveData
-            return buffer
+        guard shouldStream(), let channels = buffer.floatChannelData else { return }
+        let n = Int(buffer.frameLength)
+        guard n > 0 else { return }
+        let src = channels[0]
+        let step = buffer.format.sampleRate / micFormat.sampleRate  // 3.0 for 48 kHz
+        var out = [Int16]()
+        out.reserveCapacity(Int(Double(n) / step) + 2)
+        var pos = resamplePos
+        while pos < Double(n - 1) {
+            let i = Int(pos), frac = Float(pos - Double(i))
+            let v = src[i] * (1 - frac) + src[i + 1] * frac
+            out.append(Int16(max(-1, min(1, v)) * 32767))
+            pos += step
         }
-        guard error == nil, out.frameLength > 0, let ch = out.int16ChannelData else { return }
-        onMic?(Data(bytes: ch[0], count: Int(out.frameLength) * 2))
+        resamplePos = pos - Double(n)  // carry the phase into the next buffer
+        let slices = max(1, n / 1600)
+        for k in 0..<slices {
+            let count = n / slices
+            let bands = micSpectrum.bands(src.advanced(by: k * count), count: count, sampleRate: buffer.format.sampleRate)
+            DispatchQueue.main.asyncAfter(deadline: .now() + Double(k) * 0.033) { [weak self] in self?.onBands?(bands, nil) }
+        }
+        forwarded += 1
+        if forwarded == 1 || forwarded % 500 == 0 {
+            Log.write("audio: forwarded \(forwarded) mic buffers (\(n) frames at \(Int(buffer.format.sampleRate)) Hz -> \(out.count) samples)")
+        }
+        out.withUnsafeBufferPointer { onMic?(Data(buffer: $0)) }
     }
 
     /// Queue a chunk of speech (int16 mono). `onPlayed(id)` fires once it has actually been heard.

@@ -63,6 +63,8 @@ final class OnyxModel: ObservableObject {
     @Published var peek = false  // pointer is over the closed notch
     @Published var dropTargeted = false
     @Published var teachSteps = 0
+    @Published var micBands = [Double](repeating: 0, count: 9)  // your voice, live
+    @Published var outBands = [Double](repeating: 0, count: 9)  // ONYX's voice, live
 
     var notchSize = CGSize(width: 200, height: 32)
     var hasNotch = true
@@ -299,6 +301,15 @@ final class OnyxModel: ObservableObject {
         guard !audio.running else { return }
         audio.onMic = { [weak self] data in
             self?.backend?.send(["type": "mic", "pcm": data.base64EncodedString()])
+        }
+        audio.onBands = { [weak self] mic, out in
+            guard let self else { return }
+            // Fast attack, slower decay: bars jump with each syllable and fall back smoothly.
+            func blend(_ old: [Double], _ new: [Float]) -> [Double] {
+                zip(old, new).map { o, n in Double(n) > o ? Double(n) : o * 0.82 + Double(n) * 0.18 }
+            }
+            if let mic { self.micBands = blend(self.micBands, mic); self.level = self.micBands.max() ?? 0 }
+            if let out { self.outBands = blend(self.outBands, out) }
         }
         audio.onPlayed = { [weak self] id in
             self?.backend?.send(["type": "played", "id": id])

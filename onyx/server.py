@@ -176,8 +176,12 @@ class Server:
         elif t == "played":
             self.audio.on_played(int(cmd.get("id", 0)))
         elif t == "audio_ready":
-            self.audio.ready, self.audio.aec = True, bool(cmd.get("aec"))
-            self.send("voice", status="duplex" if self.audio.aec else "ready", wake_words=self.cfg.wake_words)
+            # Without echo cancellation ONYX would hear itself and "interrupt" its own speech,
+            # so full duplex is only used when the app's voice processing is on.
+            self.audio.aec = bool(cmd.get("aec"))
+            self.audio.ready = self.audio.aec
+            self.send("voice", status="duplex" if self.audio.aec else "ready (no echo cancellation: turn-taking voice)",
+                      wake_words=self.cfg.wake_words)
         elif t == "audio_stopped":
             self.audio.ready = False
         elif t == "panel":
@@ -402,9 +406,10 @@ class Server:
                 audio = self.mic.record(
                     start_timeout=None,
                     stop_flag=lambda: self.listen_now.is_set() or self.busy.is_set() or not self.hands_free
-                    or self.quit.is_set() or bool(self.speaker and self.speaker.speaking),
+                    or self.quit.is_set() or bool(self.speaker and self.speaker.speaking)
+                    or self.audio.ready,  # the app's echo-cancelled audio took over: hand over to full duplex
                 )
-                if audio is None:
+                if audio is None or self.audio.ready:
                     continue
                 heard, _ = self.asr.transcribe(audio)
                 if not heard:
@@ -450,10 +455,27 @@ class Server:
         capturing = engaged = False
         silence = 0
         votes: collections.deque = collections.deque(maxlen=9)
+        silent_reads = 0
         while self.audio.ready and not self.quit.is_set():
             blk = self.audio.read(1.0)
             if blk is None:
+                silent_reads += 1
+                if silent_reads >= 4:  # no audio from the app for 4 s: fall back to the local mic
+                    self.audio.ready = False
+                    self.send("error", message="No audio is arriving from ONYX's microphone engine; using the basic mic instead.")
+                    if self.state in ("listening", "transcribing"):
+                        self.set_state("idle")
+                    return
+                if self.listen_now.is_set() and time.time() > self.follow_up_until:
+                    self.listen_now.clear()
+                    self.send("heard", text="")
+                    self.set_state("idle")
                 continue
+            silent_reads = 0
+            if self.listen_now.is_set() and not capturing and time.time() > self.follow_up_until:
+                self.listen_now.clear()  # nobody spoke after the mic button: stop "listening"
+                self.send("heard", text="")
+                self.set_state("idle")
             speaking = bool(self.speaker and self.speaker.speaking)
             # Be stricter while ONYX talks: residual echo must not trigger a barge-in.
             speech = det.is_speech(blk, 0.65 if speaking else 0.5)

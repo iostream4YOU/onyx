@@ -80,7 +80,7 @@ struct Orb: View {
             let pulse: Double = {
                 switch state {
                 case "listening": return 1 + min(0.45, level * 0.9)
-                case "speaking": return 1 + 0.08 * sin(t * 9)
+                case "speaking": return 1 + min(0.3, level * 0.5)
                 case "waiting": return 1 + 0.06 * sin(t * 4)
                 default: return 1 + 0.03 * sin(t * 1.6)
                 }
@@ -113,26 +113,34 @@ struct Orb: View {
     }
 }
 
-/// Small animated bars: the mic level while listening, a lively wave while speaking.
+/// Voice bars driven by a real frequency spectrum: your voice while listening, ONYX's while it speaks.
 struct Waveform: View {
     var state: String
     var level: Double
     var bars = 5
+    var bands: [Double] = []
 
     var body: some View {
-        TimelineView(.animation) { tl in
-            let t = tl.date.timeIntervalSinceReferenceDate
-            HStack(spacing: 2.5) {
-                ForEach(0..<bars, id: \.self) { i in
-                    let phase = t * 8 + Double(i) * 0.9
-                    let amp: Double = state == "listening" ? max(0.15, level) : state == "speaking" ? 0.55 : 0.18
-                    Capsule()
-                        .fill(LinearGradient(colors: [Color(red: 0.25, green: 0.85, blue: 1), Color(red: 1, green: 0.35, blue: 0.75)],
-                                             startPoint: .bottom, endPoint: .top))
-                        .frame(width: 3, height: 4 + 12 * amp * (0.55 + 0.45 * sin(phase)))
-                }
+        let values = sample(bands, bars)
+        HStack(spacing: 2.5) {
+            ForEach(0..<bars, id: \.self) { i in
+                Capsule()
+                    .fill(LinearGradient(colors: [Color(red: 0.25, green: 0.85, blue: 1), Color(red: 1, green: 0.35, blue: 0.75)],
+                                         startPoint: .bottom, endPoint: .top))
+                    .frame(width: 3, height: 3 + 17 * values[i])
             }
-            .frame(height: 18)
+        }
+        .frame(height: 20)
+        .animation(.easeOut(duration: 0.08), value: values)
+    }
+
+    /// Resample the spectrum to the number of bars (centre bands weighted, like a voice meter).
+    private func sample(_ b: [Double], _ count: Int) -> [Double] {
+        guard !b.isEmpty else { return Array(repeating: state == "thinking" ? 0.15 : 0.05, count: count) }
+        return (0..<count).map { i in
+            let pos = Double(i) / Double(max(1, count - 1)) * Double(b.count - 1)
+            let lo = Int(pos), hi = min(b.count - 1, lo + 1), f = pos - Double(lo)
+            return min(1, b[lo] * (1 - f) + b[hi] * f)
         }
     }
 }
@@ -155,7 +163,7 @@ struct LiveActivity: View {
             if model.state == "thinking" || model.state == "transcribing" {
                 ProgressView().controlSize(.small).scaleEffect(0.7).padding(.trailing, 8)
             } else {
-                Waveform(state: model.state, level: model.level, bars: 4).padding(.trailing, 8)
+                Waveform(state: model.state, level: model.level, bars: 4, bands: model.state == "speaking" ? model.outBands : model.micBands).padding(.trailing, 8)
             }
         }
         .contentShape(Rectangle())
@@ -216,7 +224,7 @@ struct Header: View {
 
     var body: some View {
         HStack(spacing: 8) {
-            Orb(state: model.state, level: model.level, size: 24)
+            Orb(state: model.state, level: model.state == "speaking" ? (model.outBands.max() ?? 0) : model.level, size: 24)
             VStack(alignment: .leading, spacing: 1) {
                 Text("ONYX").font(.system(size: 13, weight: .heavy, design: .rounded)).tracking(3)
                 Text(model.stateLabel).font(.system(size: 11)).foregroundStyle(.white.opacity(0.55)).lineLimit(1)
@@ -337,7 +345,7 @@ struct Conversation: View {
                     }
                     if model.state == "listening" {
                         HStack(spacing: 10) {
-                            Waveform(state: "listening", level: model.level, bars: 9)
+                            Waveform(state: "listening", level: model.level, bars: 13, bands: model.micBands)
                             Text(model.heard.isEmpty ? "Listening…" : model.heard)
                                 .font(.system(size: 13)).foregroundStyle(.white.opacity(0.6))
                         }
