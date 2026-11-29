@@ -121,7 +121,8 @@ struct Eyes: View {
                 eye(left: true, w: w, h: h, look: look, voice: voice)
                 eye(left: false, w: w, h: h, look: look, voice: voice)
             }
-            .offset(x: look.dx * h * 0.42, y: look.dy * h * 0.26 + bob)
+            // Vertical travel is kept small so, under the notch, the eyes never rise into the camera housing.
+            .offset(x: look.dx * h * 0.42, y: look.dy * h * 0.15 + bob)
         }
         .frame(width: 2 * w + gap + h * 0.9, height: h * 1.5)
         .drawingGroup()
@@ -145,7 +146,7 @@ struct Eyes: View {
         default:
             // Looking sideways, the far eye narrows a little: a hint of a turning head.
             let turn = look.dx * (left ? -1 : 1)
-            let widen: CGFloat = gaze.mood == .surprised ? 1.22 : 1 + CGFloat(voice) * 0.22
+            let widen: CGFloat = gaze.mood == .surprised ? 1.16 : 1 + CGFloat(voice) * 0.16
             let lid = min(1, max(gaze.lid, gaze.mood == .sad ? 0.38 : 0))
             RoundedRectangle(cornerRadius: w / 2, style: .continuous)
                 .fill(color)
@@ -234,16 +235,22 @@ struct HeartBurst: View {
 }
 
 /// The resting notch: ONYX's eyes peek out just under the camera.
+/// They sit in the chin below the hardware notch, centred in it, and are masked to it, so no
+/// part of them can ever end up hidden behind the camera housing.
 struct IdleFace: View {
     @ObservedObject var model: OnyxModel
     var body: some View {
+        let peek = model.island == .peek
         VStack(spacing: 0) {
-            Spacer(minLength: 0)
+            Color.clear.frame(height: model.notchSize.height)  // the camera housing: never draw here
             Eyes(gaze: model.gaze, meter: model.meter, state: model.state == "error" ? "error" : "idle",
-                 height: model.island == .peek ? 12.5 : 11)
+                 height: peek ? 11.5 : 10.5)
+                .frame(maxWidth: .infinity)
+                .frame(height: OnyxModel.chin + (peek ? 6 : 0))
+                .mask(Rectangle())
                 .contentShape(Rectangle())
                 .onTapGesture { model.gaze.tapped() }
-                .padding(.bottom, model.island == .peek ? 4 : 2.5)
+            Spacer(minLength: 0)
         }
     }
 }

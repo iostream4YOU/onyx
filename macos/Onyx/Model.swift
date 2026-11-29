@@ -136,7 +136,7 @@ final class OnyxModel: ObservableObject {
     static let expandedSize = CGSize(width: 600, height: 430)
     static let ear: CGFloat = 14
     static let faceWing: CGFloat = 26
-    static let chin: CGFloat = 15  // the strip under the camera where the eyes sit at rest
+    static let chin: CGFloat = 20  // the strip under the camera where the eyes sit at rest
 
     var busy: Bool { ["listening", "transcribing", "thinking", "speaking", "waiting", "reading", "teaching"].contains(state) }
     var current: Turn? { turns.last }
@@ -318,6 +318,10 @@ final class OnyxModel: ObservableObject {
         case "smile": gaze.tapped(); steps = []
         case "love": gaze.tapped(); gaze.tapped(); gaze.tapped(); steps = []
         case "sad": gaze.react(.sad, for: 2); steps = []
+        case "up":  // worst case for the notch: looking straight up, eyes wide
+            gaze.react(.surprised, for: 3)
+            gaze.lookAt(NSPoint(x: 855, y: 5000), from: NSPoint(x: 855, y: 0))
+            steps = []
         case "ptt":  // exercise the real talk-key path (mic on for 1.5 s), then cancel so nothing is sent
             pttDown("command")
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in self?.pttUp(cancel: true) }
