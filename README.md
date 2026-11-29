@@ -60,8 +60,11 @@ belongs to, so "what's on my screen?", "what does this error mean?" or "what did
 are answered from an always-current view. A 15-minute timeline of what changed also makes "what was that
 npm error a minute ago?" work. Password managers are cut out of the stream itself.
 
-**It lives in the notch, and grows only as much as it needs.** ONYX is invisible until you need it: a black
-shape that matches the MacBook notch exactly. One shape springs between states: a caption row while you talk
+**It lives in the notch, and it has a face.** Two little eyes peek out just under the camera. They follow your
+cursor anywhere on screen (the far eye narrows as they turn), blink (sometimes twice), glance up and drift while
+ONYX thinks, bounce with your voice while it listens, go wide when you call it, turn into ^ ^ when something's done
+or droop when it isn't, get sleepy when you leave them alone, and become hearts, with a little burst of hearts,
+if you tap them a few times. They tint with what ONYX is doing. The notch grows only as much as it needs. One shape springs between states: a caption row while you talk
 (settled words in white, new ones lighter until they settle), a status line with a moving glint while it works,
 a soft rotating glow while the model thinks, a result card with a bright comet that runs once around the edge
 when something's done (a shake when it isn't), approvals with Allow/Deny right in the notch, a countdown in
@@ -99,9 +102,12 @@ It's built to be trusted, not just to demo well:
 | Neural voice (Kokoro-82M, CPU) | ~4x faster than real time; speech starts ~0.6 s after the first sentence |
 | Instant commands (no model) | parse < 1 ms; request to answer **~50 ms** (e.g. "what time is it" 47 ms, a YouTube search in Brave 41 ms in-engine) |
 | Speech to text | **Parakeet TDT 0.6B v3** (int8, CPU): 53 ms for 1.5 s of speech, 152 ms for 7 s. Whisper small.en on the GPU: 637–764 ms for the same clips |
+| Engine memory while idle | **3.4 GB → 37 MB**: the model loads on demand (7.5 s cold on a loaded 8 GB Mac, started while you're still talking) and unloads after 5 idle minutes |
+| App start to ready | ~7 s → **1.2 s** (nothing heavy loads at launch) |
+| Prompt cache (6.2k tokens) | **945 MB → 504 MB** with an 8-bit KV cache (first token 86 → 95 ms warm, decode 24 → ~21 tok/s; greedy OnyxBench 56/57 unchanged, Hard 17 → 16 of 20) |
 | Model after idle on 8 GB | macOS compresses the idle model (2.9 of 3.9 GB measured): first token **17–25 s** cold → **1.6 s** with warm-up on intent |
 | Self-learning training | prefix-cached LoRA, peak **4.4 GB** with the full 6,197-token tool context |
-| Unit tests | 146 (incl. real-speech barge-in, hold-to-talk with live captions, dictation cleanup, scanned-PDF OCR, teach-mode replay, the eval gate) |
+| Unit tests | 157 (incl. real-speech barge-in, hold-to-talk with live captions, dictation cleanup, scanned-PDF OCR, teach-mode replay, the eval gate) |
 
 Latency varies between runs with memory pressure. On 8 GB, swap use from other apps moved the median first
 token between about 220 and 370 ms.
@@ -217,6 +223,9 @@ Things to try:
 | A 4B model takes seconds for "volume 30" | **Instant commands.** A conservative grammar (`agent/fastpath.py`) handles open/quit apps and sites, searches on a named site or browser, volume, dark mode, timers, music, reminders, "play X on YouTube" and "play the first video". Compound requests are split at "and/then" only where *every* part parses ("open Brave and search X on YouTube" becomes one step: the YouTube search opened in Brave). Steps run through the agent's own pipeline (policy, approval, journal, undo) and are written to the conversation history, so the model understands a follow-up. A query that hides a second instruction or points at the screen ("search for that error") goes to the model. |
 | Whisper on the GPU takes ~0.7 s per pass: too slow to caption speech live | **Parakeet TDT 0.6B v3** through ONNX Runtime on the CPU (the Core ML provider was ~4x slower here: it split the graph into 300+ partitions). 5x faster than Whisper on the GPU for the same clips, so the utterance in progress is re-transcribed every 0.3 s and shown as you speak; a stale caption is dropped by utterance id. The wake word is spotted in those captions, so the notch opens while you're still talking. Whisper stays as the fallback. |
 | On an 8 GB Mac the idle model is compressed by macOS and the next answer starts 20 s late | **Warm-up on intent.** The moment you press the talk key, click the mic, open the panel or say the wake word, one token runs through the cached prompt in the background (under the same lock as generation), touching every weight and the whole KV cache while you're still speaking or typing. The voice model is never loaded while the LLM generates, so they don't fight over memory. |
+| A 3.4 GB model kept loaded "just in case" makes the whole Mac swap | **The model loads on demand** (`llm/lazy.py`). Instant commands never need it, so it loads only for real questions, and unloads after 5 idle minutes. Reloading from disk (weights plus the 0.5 GB prompt-cache file) beats paging a compressed model back in, and it starts *while you're still talking*: the live caption is checked against the instant-command grammar and, if it won't match, the model begins loading (the same for typing in the panel). |
+| The mic meter redrew the entire UI 30 times a second | Fast-changing values (voice level, frequency bands, where the eyes look) live in their own small observable objects, so only the waveform and the eyes redraw, never the panel or the conversation. The face is one Metal layer (`drawingGroup`), and every animation timeline pauses when hidden. |
+| 8 GB is shared with everything else you run | **A memory diet.** The prompt cache is quantized to 8 bits (945 → 504 MB; greedy OnyxBench unchanged at 56/57, OnyxBench-Hard 16/20 vs 17/20; `ONYX_KV_BITS=16` restores it); speech recognition unloads after 2 idle minutes (it reloads in 0.9 s while audio is buffered) and the voice after 10; the engine logs MLX memory after every model request. The voice stays at full precision: the 8-bit Kokoro export measurably changed the sound and the fp16 one ran 3x slower on the CPU. |
 | Notch apps stutter when the window resizes mid-animation | **The window never changes size.** It's as big as the largest state and fully transparent; only the SwiftUI shape springs (a livelier spring growing, a damped one shrinking). The panel ignores the mouse except while the pointer is over the island, tracked with global and local mouse monitors, so clicks pass straight through everywhere else. Animation timelines pause when their view is hidden. |
 | Music info usually means polling AppleScript | Apple Music and Spotify post a **distributed notification** on every play, pause and track change, so the notch updates instantly with no polling; AppleScript is used once per track for the cover art. The card's tint is the cover's most colourful sample (an average turns grey). |
 | Voice feels slow if speech waits for the whole reply | Tokens stream through a filter that hides tool-call markup, then a sentence splitter, so the **first sentence is spoken while the rest is still generating**. Enter cuts speech off instantly (barge-in). |
@@ -245,13 +254,14 @@ Things to try:
 macos/
   Onyx/        SwiftUI notch app: NotchController (fixed transparent panel, pointer hit-testing),
                Island (compact states: captions, status, results, approvals, timer, comet ring, glow),
-               NotchView (shape, orb, full panel), HotKeys (hold right ⌘ / right ⌥), NowPlaying (Music/Spotify),
+               Face (the eyes, gaze, blinking, moods; fast-changing meters), NotchView (shape, full panel),
+               HotKeys (hold right ⌘ / right ⌥, a listen-only event tap), NowPlaying (Music/Spotify),
                AudioIO (echo-cancelled mic, FFT bands), Backend (engine process + JSON lines), Model
   build.sh     swiftc -> build/Onyx.app (ad-hoc signed), make_icon.py draws the icon
 onyx/
   server.py    engine for the notch app: JSON-lines protocol, agent/voice/approval threads
   agent/       loop.py (agent loop), fastpath.py (instant commands), parse.py (tolerant tool-call parsing), prompts.py
-  llm/         mlx_backend.py (MLX + KV-cache reuse + disk cache), fake.py (scripted model for tests)
+  llm/         mlx_backend.py (MLX, 8-bit KV cache, prefix reuse, disk cache), lazy.py (load on demand, unload when idle), fake.py
   safety/      policy.py (risk + taint rules), journal.py (audit log + undo)
   tools/       one module per area; @tool turns typed Python functions into schemas
   voice/       asr.py (Parakeet / Whisper + wake word), dictation.py (cleanup + typing), tts.py (pipelined speech), vad.py (Silero), bridge.py (app audio), mic.py,
@@ -298,7 +308,7 @@ Environment variables: `ONYX_MODEL`, `ONYX_ASR_MODEL`, `ONYX_VOICE`, `ONYX_HOME_
 ## Roadmap
 
 - Launch at login; a settings sheet for the hotkeys
-- 8-bit KV cache for the prompt cache (~450 MB less memory) and a fused adapter
+- Fuse the self-learned adapter into the weights
 - More notch widgets: a clipboard shelf, quick controls, pinned apps
 - Run the benchmark against real apps inside macOS VMs (Tart) instead of mocks, plus a held-out task set
 - Fuse the self-learned adapter into the weights (no latency cost), and run self-learning automatically overnight while charging

@@ -42,6 +42,9 @@ class Config:
 
     max_steps: int = 8
     max_tokens: int = 400
+    kv_bits: int = field(default_factory=lambda: int(os.environ.get("ONYX_KV_BITS", "8")))
+    # The notch app loads the model on demand and unloads it after this many idle seconds (0 = keep it loaded).
+    llm_idle_s: float = field(default_factory=lambda: float(os.environ.get("ONYX_LLM_IDLE", "300")))
     temperature: float = 0.3
     history_token_budget: int = 5000
     tool_output_chars: int = 1800

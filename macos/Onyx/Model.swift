@@ -60,13 +60,26 @@ final class OnyxModel: ObservableObject {
     @Published var turns: [Turn] = []
     @Published var heard = ""
     @Published var confirm: ConfirmRequest? { didSet { refresh() } }
-    @Published var level: Double = 0
+    /// Fast-changing values live in their own objects so they don't redraw the whole UI (see Face.swift).
+    let meter = Meter()
+    let gaze = Gaze()
     @Published var handsFree = true
     @Published var speak = true
     @Published var screenOn = false
     @Published var learning = false
     @Published var duplex = false
-    @Published var input = ""
+    @Published var input = "" { didSet { if input != oldValue { typed() } } }
+    private var typingWork: DispatchWorkItem?
+
+    /// Tell the engine what's being typed (debounced), so it can wake the model early if the request will need it.
+    private func typed() {
+        typingWork?.cancel()
+        let text = input
+        guard text.count >= 8 else { return }
+        let w = DispatchWorkItem { [weak self] in self?.backend?.send(["type": "typing", "text": text]) }
+        typingWork = w
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5, execute: w)
+    }
     @Published var pending: [Attachment] = []  // attached, not sent yet
     @Published var errorText = ""
     @Published var stats = ""
@@ -74,8 +87,6 @@ final class OnyxModel: ObservableObject {
     @Published var peek = false { didSet { if oldValue != peek { refresh() } } }  // pointer is over the closed notch
     @Published var dropTargeted = false { didSet { if oldValue != dropTargeted { refresh() } } }
     @Published var teachSteps = 0
-    @Published var micBands = [Double](repeating: 0, count: 9)  // your voice, live
-    @Published var outBands = [Double](repeating: 0, count: 9)  // ONYX's voice, live
 
     // The compact island
     @Published private(set) var island: Island = .idle
@@ -124,6 +135,8 @@ final class OnyxModel: ObservableObject {
 
     static let expandedSize = CGSize(width: 600, height: 430)
     static let ear: CGFloat = 14
+    static let faceWing: CGFloat = 26
+    static let chin: CGFloat = 15  // the strip under the camera where the eyes sit at rest
 
     var busy: Bool { ["listening", "transcribing", "thinking", "speaking", "waiting", "reading", "teaching"].contains(state) }
     var current: Turn? { turns.last }
@@ -136,8 +149,9 @@ final class OnyxModel: ObservableObject {
     func size(for i: Island) -> CGSize {
         let nw = notchSize.width, nh = notchSize.height
         switch i {
-        case .idle: return CGSize(width: nw + 12, height: nh)
-        case .peek: return CGSize(width: nw + 34, height: nh + 6)
+        // At rest the notch grows a small chin under the camera for the eyes.
+        case .idle: return CGSize(width: nw + 12, height: nh + Self.chin)
+        case .peek: return CGSize(width: nw + 34, height: nh + Self.chin + 6)
         case .timer: return CGSize(width: nw + 156, height: nh)
         case .music: return CGSize(width: nw + 112, height: nh)
         case .musicCard: return CGSize(width: max(nw + 230, 440), height: nh + 72)
@@ -150,6 +164,17 @@ final class OnyxModel: ObservableObject {
             return CGSize(width: w, height: nh + 16 + CGFloat(resultLines(width: w)) * 18 + 10)
         case .confirm: return CGSize(width: max(nw + 260, 480), height: nh + 104)
         case .expanded: return Self.expandedSize
+        }
+    }
+
+    /// The iris's position on screen (it looks at the cursor from here).
+    func irisCenter(in screen: NSRect) -> NSPoint {
+        let w = shapeSize.width, nh = notchSize.height
+        let left = screen.midX - w / 2
+        switch island {
+        case .idle, .peek: return NSPoint(x: screen.midX, y: screen.maxY - nh - Self.chin / 2)
+        case .expanded: return NSPoint(x: left + Self.ear + 18 + 13, y: screen.maxY - nh - 20)
+        default: return NSPoint(x: left + Self.ear + 12 + 9, y: screen.maxY - nh / 2)
         }
     }
 
@@ -204,7 +229,7 @@ final class OnyxModel: ObservableObject {
         resultIcon = icon
         let secs = seconds ?? min(12, 2.4 + Double(text.count) * 0.045)
         resultUntil = Date().addingTimeInterval(secs)
-        if ok { successTick += 1 } else { errorTick += 1 }
+        if ok { successTick += 1; gaze.react(.happy, for: 1.2) } else { errorTick += 1; gaze.react(.sad, for: 1.5) }
         refresh()
         scheduleRefresh(after: secs + 0.05)
     }
@@ -290,6 +315,9 @@ final class OnyxModel: ObservableObject {
         case "clear":
             confirm = nil
             steps = []
+        case "smile": gaze.tapped(); steps = []
+        case "love": gaze.tapped(); gaze.tapped(); gaze.tapped(); steps = []
+        case "sad": gaze.react(.sad, for: 2); steps = []
         case "ptt":  // exercise the real talk-key path (mic on for 1.5 s), then cancel so nothing is sent
             pttDown("command")
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in self?.pttUp(cancel: true) }
@@ -315,6 +343,7 @@ final class OnyxModel: ObservableObject {
     /// A talk key went down: "command" (ask ONYX) or "dictate" (type into the front app).
     func pttDown(_ mode: String) {
         pttMode = mode
+        gaze.react(.surprised, for: 0.45)
         captionStable = ""; captionFresh = ""; status = ""
         resultUntil = .distantPast
         audio.stopPlayback()
@@ -467,7 +496,7 @@ final class OnyxModel: ObservableObject {
         case "status":
             state = str("state")
             detail = str("detail")
-            if state == "idle" { level = 0; scheduleAutoCollapse() } else { cancelAutoCollapse() }
+            if state == "idle" { meter.level = 0; scheduleAutoCollapse() } else { cancelAutoCollapse() }
             if state == "teaching" { expand(focus: false) }
             if state == "working" && !detail.isEmpty { status = detail }
             if state == "thinking" && status.isEmpty { status = "Thinking…" }
@@ -486,8 +515,9 @@ final class OnyxModel: ObservableObject {
             duplex = str("status") == "duplex"
         case "wake":
             captionStable = ""; captionFresh = ""; resultUntil = .distantPast
+            gaze.react(.surprised, for: 0.5)
         case "level":
-            level = e["rms"] as? Double ?? 0
+            meter.level = e["rms"] as? Double ?? 0
         case "heard":
             heard = str("text")
             if !heard.isEmpty { setCaption(heard) }
@@ -573,8 +603,8 @@ final class OnyxModel: ObservableObject {
             startAudio { [weak self] _ in self?.backend?.send(["type": "listen"]) }
         case "mic_off":  // the conversation you started is over: release the microphone
             audio.stop()
-            micBands = Array(repeating: 0, count: micBands.count)
-            outBands = Array(repeating: 0, count: outBands.count)
+            meter.mic = Array(repeating: 0, count: meter.mic.count)
+            meter.out = Array(repeating: 0, count: meter.out.count)
             backend?.send(["type": "audio_stopped"])
         case "settings":
             handsFree = e["hands_free"] as? Bool ?? handsFree
@@ -651,8 +681,9 @@ final class OnyxModel: ObservableObject {
             func blend(_ old: [Double], _ new: [Float]) -> [Double] {
                 zip(old, new).map { o, n in Double(n) > o ? Double(n) : o * 0.82 + Double(n) * 0.18 }
             }
-            if let mic { self.micBands = blend(self.micBands, mic); self.level = self.micBands.max() ?? 0 }
-            if let out { self.outBands = blend(self.outBands, out) }
+            let m = self.meter
+            if let mic { m.mic = blend(m.mic, mic); m.level = m.mic.max() ?? 0 }
+            if let out { m.out = blend(m.out, out) }
         }
         audio.onPlayed = { [weak self] id in
             self?.backend?.send(["type": "played", "id": id])

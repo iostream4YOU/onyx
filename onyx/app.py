@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Callable
+
 import collections
 import json
 import re
@@ -68,7 +70,9 @@ def live_context() -> dict:
     return ctx
 
 
-def build_agent(confirm: ConfirmFn, cfg: Config | None = None, llm=None) -> Agent:
+def build_agent(confirm: ConfirmFn, cfg: Config | None = None, llm=None, lazy: bool = False,
+                on_model: Callable[[str], None] | None = None, log: Callable[[str], None] = print) -> Agent:
+    """lazy=True (the notch app): the model loads on first use and unloads after cfg.llm_idle_s idle seconds."""
     cfg = cfg or get_config()
     if llm is None:
         from onyx.llm.mlx_backend import MLXModel
@@ -76,7 +80,17 @@ def build_agent(confirm: ConfirmFn, cfg: Config | None = None, llm=None) -> Agen
         from pathlib import Path
 
         adapter = cfg.adapter if cfg.adapter and Path(cfg.adapter).exists() else None
-        llm = MLXModel(cfg.model, max_tokens=cfg.max_tokens, temperature=cfg.temperature, adapter_path=adapter)
+
+        def make():
+            return MLXModel(cfg.model, max_tokens=cfg.max_tokens, temperature=cfg.temperature, adapter_path=adapter,
+                            kv_bits=cfg.kv_bits)
+
+        if lazy and cfg.llm_idle_s > 0:
+            from onyx.llm.lazy import LazyLLM
+
+            llm = LazyLLM(make, idle_s=cfg.llm_idle_s, on_state=on_model, log=log)
+        else:
+            llm = make()
     return Agent(
         llm,
         load_all(),

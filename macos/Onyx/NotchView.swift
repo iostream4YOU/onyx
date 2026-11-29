@@ -63,7 +63,7 @@ struct NotchView: View {
                 .frame(width: size.width, height: size.height)
                 .shadow(color: island == .expanded || compact ? .black.opacity(0.45) : Color(red: 0.4, green: 0.6, blue: 1).opacity(island == .peek ? 0.55 : 0),
                         radius: island == .expanded ? 18 : (compact ? 10 : 6), y: island == .expanded ? 8 : 3)
-                .opacity(model.hasNotch || island != .idle ? 1 : 0)
+
 
             Group {
                 if island == .expanded {
@@ -72,6 +72,12 @@ struct NotchView: View {
                         .padding(.top, model.notchSize.height + 4)
                         .transition(.asymmetric(insertion: .opacity.animation(.easeOut(duration: 0.25).delay(0.12)),
                                                 removal: .opacity.animation(.easeIn(duration: 0.1))))
+                } else if island == .idle || island == .peek {
+                    IdleFace(model: model)
+                        .frame(width: size.width, height: size.height)
+                        .contentShape(Rectangle())
+                        .onTapGesture { model.expand(focus: true, why: "notch tap") }
+                        .transition(.opacity.animation(.easeOut(duration: 0.2)))
                 } else if compact {
                     CompactIsland(model: model)
                         .frame(width: size.width, height: size.height, alignment: .top)
@@ -84,6 +90,11 @@ struct NotchView: View {
             }
             .frame(width: size.width, height: size.height, alignment: .top)
             .clipShape(NotchShape(topRadius: top, bottomRadius: bottom))
+
+            GazeHearts(gaze: model.gaze)
+                .offset(x: 0, y: model.notchSize.height + OnyxModel.chin / 2)
+                .frame(width: 0, height: 0)
+                .frame(maxWidth: .infinity)
 
             // A comet runs around the edge when something finishes (green), or a timer rings (orange).
             TraceRing(tick: model.successTick, top: top, bottom: bottom,
@@ -241,7 +252,8 @@ struct Header: View {
 
     var body: some View {
         HStack(spacing: 8) {
-            Orb(state: model.state, level: model.state == "speaking" ? (model.outBands.max() ?? 0) : model.level, size: 24)
+            Eyes(gaze: model.gaze, meter: model.meter, state: model.state, height: 16)
+                .frame(width: 34, height: 26)
             VStack(alignment: .leading, spacing: 1) {
                 Text("ONYX").font(.system(size: 13, weight: .heavy, design: .rounded)).tracking(3)
                 Text(model.stateLabel).font(.system(size: 11)).foregroundStyle(.white.opacity(0.55)).lineLimit(1)
@@ -362,7 +374,7 @@ struct Conversation: View {
                     }
                     if model.state == "listening" {
                         HStack(spacing: 10) {
-                            Waveform(state: "listening", level: model.level, bars: 13, bands: model.micBands)
+                            LiveWaveform(meter: model.meter, speaking: false, bars: 13)
                             Text(model.heard.isEmpty ? "Listening…" : model.heard)
                                 .font(.system(size: 13)).foregroundStyle(.white.opacity(0.6))
                         }

@@ -69,7 +69,7 @@ class Plan:
 # ---------------------------------------------------------------- normalising
 
 _LEAD = re.compile(
-    r"^(?:(?:hey|hi|yo|ok|okay|so|um+|uh+|er+|alright|all right|now|and|then|also|please|kindly|just|right|"
+    r"^(?:(?:hey|hi|yo|ok|okay|so|um+|uh+|er+|ugh+|hmm+|oh|alright|all right|now|and|then|also|please|kindly|just|right|"
     r"onyx|oniks|onix|on x)\b[\s,.!]*)+", re.I)
 _POLITE = re.compile(
     r"^(?:(?:can|could|would|will) you(?: please)?(?: just)?|please|i want you to|i need you to|i'd like you to|"

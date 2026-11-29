@@ -141,8 +141,9 @@ final class NotchController {
     }
 
     private func updatePointer(_ p: NSPoint) {
+        model.gaze.lookAt(p, from: model.irisCenter(in: geo.screen.frame))
         let overIsland = islandRect.contains(p)
-        let takesClicks = overIsland && model.island != .idle || model.expanded && islandRect.contains(p)
+        let takesClicks = overIsland
         if panel.ignoresMouseEvents == takesClicks { panel.ignoresMouseEvents = !takesClicks }
         let peek = !model.expanded && notchHitRect.contains(p) && (model.island == .idle || model.island == .peek)
         if peek != model.peek { model.peek = peek }

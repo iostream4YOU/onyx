@@ -95,6 +95,7 @@ class Server:
         self._asr_lock = threading.Lock()
         self._speaker_lock = threading.Lock()
         self._last_warm = 0.0
+        self.last_spoke = time.time()
         self._speaker_loading = threading.Event()
         from onyx import settings
 
@@ -137,10 +138,16 @@ class Server:
             from onyx.app import build_agent
             from onyx.voice.tts import Speaker
 
-            self.set_state("starting", "Loading the model")
-            self.agent = build_agent(self.confirm, self.cfg)
-            self.set_state("starting", "Warming up")
+            self.set_state("starting", "Starting up")
+            # The model loads when a request needs it (instant commands never do) and unloads when idle.
+            self.agent = build_agent(self.confirm, self.cfg, lazy=True, on_model=lambda st: self.send("model", state=st),
+                                     log=lambda msg: print(msg, file=sys.stderr, flush=True))
             self.agent.warmup(cache_dir=self.cfg.data_dir / "cache")
+            cache_dir = self.cfg.data_dir / "cache"
+            if getattr(self.agent.llm, "loaded", True) is False and not any(cache_dir.glob("prefix-*.safetensors")):
+                # First launch (or a new model): build the prompt cache once in the background, so later
+                # loads take a second or two. The model unloads again when idle.
+                threading.Thread(target=self.agent.llm.warm, daemon=True, name="onyx-first-prefill").start()
             _ = Speaker  # the neural voice loads on first use (see ensure_speaker), to keep memory free
             screen = self._start_screen()
             self.send("ready", name=NAME, model=self.cfg.model.split("/")[-1], tools=len(self.agent.tools),
@@ -193,6 +200,14 @@ class Server:
         self.last_voice = time.time()
         return self.asr
 
+    def maybe_prewarm(self, text: str, why: str) -> None:
+        """Load the model while the user is still talking or typing, but only if the request so far
+        isn't an instant command (those never need it)."""
+        from onyx.agent import fastpath
+
+        if len(text.split()) >= 3 and fastpath.parse(text, voice=True) is None:
+            self.prewarm(why)
+
     def prewarm(self, why: str = "") -> None:
         """The user is about to ask something: page the model back in while they speak or type."""
         if self.agent is None or self.busy.is_set() or time.time() - self._last_warm < 20:
@@ -211,16 +226,36 @@ class Server:
                 traceback.print_exc()
         threading.Thread(target=run, daemon=True, name="onyx-prewarm").start()
 
+    ASR_IDLE_S = 120    # speech recognition reloads in ~0.9 s (audio is buffered meanwhile)
+    VOICE_IDLE_S = 600  # the neural voice takes ~2-3 s to reload, so it stays longer
+
     def _janitor(self) -> None:
-        """Unload speech recognition after 5 minutes without voice use, giving the memory back."""
+        """Give memory back on an 8 GB Mac: unload speech recognition and the voice when they sit idle.
+        Idle models get compressed by macOS anyway, which then slows everything down; unloading is cleaner."""
+        while not self.quit.is_set():
+            time.sleep(20)
+            self._unload_idle(time.time())
+
+    def _unload_idle(self, now: float) -> list[str]:
         import gc
 
-        while not self.quit.is_set():
-            time.sleep(60)
-            if self.asr is not None and not self.hands_free and not self.audio.ready and time.time() - self.last_voice > 300:
-                with self._asr_lock:
-                    self.asr = None
-                gc.collect()
+        freed = []
+        if (self.asr is not None and not self.hands_free and not self.audio.ready and self.ptt is None
+                and now - self.last_voice > self.ASR_IDLE_S):
+            with self._asr_lock:
+                self.asr = None
+            freed.append("speech recognition")
+        sp = self.speaker
+        if (sp is not None and not sp.speaking and not self.busy.is_set()
+                and now - max(self.last_spoke, self.last_voice) > self.VOICE_IDLE_S):
+            with self._speaker_lock:
+                self.speaker = None
+                self._speaker_loading.clear()
+            freed.append("voice")
+        if freed:
+            gc.collect()
+            print(f"janitor: unloaded {', '.join(freed)}", file=sys.stderr, flush=True)
+        return freed
 
     def _start_screen(self) -> str:
         if not self.cfg.screen_watch:
@@ -251,7 +286,6 @@ class Server:
             runtime.attachments().clear() if not name else runtime.attachments().remove(name)
             self.send("attachments", files=[d.summary() for d in runtime.attachments().docs.values()])
         elif t == "listen":
-            self.prewarm("mic")
             if self.speaker:
                 self.speaker.stop()
             self.listen_now.set()
@@ -269,8 +303,6 @@ class Server:
             self.ptt = "dictate" if t == "dictate_start" else "command"
             self.ptt_release.clear()
             self.ptt_discard = False
-            if self.ptt == "command":
-                self.prewarm("talk key")
             self.listen_now.set()
             self.follow_up_until = time.time() + 120
             self.set_state("dictating" if self.ptt == "dictate" else "listening")
@@ -296,8 +328,8 @@ class Server:
             self.app_audio_failed = True
         elif t == "panel":
             self.panel_open = bool(cmd.get("open"))
-            if self.panel_open:
-                self.prewarm("panel")
+        elif t == "typing":  # what's in the panel's text field (debounced): warm the model if it'll be needed
+            self.maybe_prewarm(str(cmd.get("text", "")), "typing")
         elif t == "teach_start":
             threading.Thread(target=self.teach_start, daemon=True).start()
         elif t == "teach_stop":
@@ -447,6 +479,7 @@ class Server:
                 write_trace(text, result, {"mode": f"notch-{source}-fast"})
                 sp = self.speaker_soon(wait=6) if self.speak else None
                 if sp and result.text:
+                    self.last_spoke = time.time()
                     sp.say(result.text)
                     if sp.speaking:
                         self.set_state("speaking")
@@ -454,7 +487,7 @@ class Server:
                 self._follow_up(source)
                 return
 
-        self.set_state("thinking")
+        self.set_state("thinking", "" if getattr(self.agent.llm, "loaded", True) else "Waking up the model…")
 
         def on_text(delta: str) -> None:
             self.send("delta", text=delta)
@@ -465,6 +498,8 @@ class Server:
         if result.cancelled:
             self.send("cancelled")
             return
+        if sp or self.speak:
+            self.last_spoke = time.time()
         if sp:
             if result.streamed:
                 sp.flush()
@@ -478,6 +513,9 @@ class Server:
                   ttft=round(result.llm[0].ttft_ms) if result.llm else 0,
                   ok=not any((not c.ok) and c.decision != "declined" for c in result.calls))
         write_trace(text, result, {"mode": f"notch-{source}"})
+        mem = getattr(self.agent.llm, "memory", None)
+        if mem:
+            print(f"memory after request: {mem()} MB", file=sys.stderr, flush=True)
         if self.learning and self.agent._turns:  # keep clean successes to learn from (stays on this Mac)
             from onyx.learn.pipeline import record_real_turn
 
@@ -731,7 +769,6 @@ class Server:
                     return  # not addressed to ONYX: show nothing
                 if self._wake_utt != utt:
                     self._wake_utt = utt
-                    self.prewarm("wake word")
                     self.send("wake")
                     self.set_state("listening")
                 text = rest
@@ -740,6 +777,8 @@ class Server:
                 text = rest if rest else text
             if text:
                 self.send("partial", text=text)
+                if self.ptt != "dictate":
+                    self.maybe_prewarm(text, "speech")
         except Exception:
             traceback.print_exc()
         finally:

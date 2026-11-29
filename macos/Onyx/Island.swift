@@ -46,6 +46,9 @@ struct CompactIsland: View {
         case .dictating:
             Image(systemName: "text.cursor").font(.system(size: 13, weight: .bold)).foregroundStyle(Color.mint)
                 .symbolEffect(.pulse, options: .repeating)
+        case .result where model.resultIcon.isEmpty:
+            // Done: the face itself smiles (or looks sad if it failed).
+            Eyes(gaze: model.gaze, meter: model.meter, state: "idle", height: 11)
         case .result:
             Image(systemName: resultSymbol).font(.system(size: 15, weight: .semibold))
                 .foregroundStyle(model.resultOK ? Color(red: 0.35, green: 0.95, blue: 0.6) : .orange)
@@ -54,7 +57,7 @@ struct CompactIsland: View {
         case .confirm:
             Image(systemName: "hand.raised.fill").font(.system(size: 13, weight: .semibold)).foregroundStyle(.yellow)
         default:
-            Orb(state: orbState, level: model.state == "speaking" ? (model.outBands.max() ?? 0) : model.level, size: 17)
+            Eyes(gaze: model.gaze, meter: model.meter, state: orbState, height: 11)
         }
     }
 
@@ -67,17 +70,17 @@ struct CompactIsland: View {
                 TimerText(ends: t.ends).font(.system(size: 13, weight: .semibold, design: .rounded)).foregroundStyle(.orange)
             }
         case .listening, .dictating:
-            Waveform(state: "listening", level: model.level, bars: 5, bands: model.micBands)
+            LiveWaveform(meter: model.meter, speaking: false, bars: 5)
         case .working, .thinking:
             if model.state == "speaking" && model.audio.running {
-                Waveform(state: "speaking", level: 0, bars: 5, bands: model.outBands)
+                LiveWaveform(meter: model.meter, speaking: true, bars: 5)
             } else {
                 ArcSpinner(color: model.island == .thinking ? Color(red: 0.6, green: 0.5, blue: 1) : Color(red: 0.35, green: 0.85, blue: 1))
                     .frame(width: 14, height: 14)
             }
         case .result:
             if model.state == "speaking" && model.audio.running {
-                Waveform(state: "speaking", level: 0, bars: 5, bands: model.outBands)
+                LiveWaveform(meter: model.meter, speaking: true, bars: 5)
             } else if !model.resultBadge.isEmpty {
                 Text(model.resultBadge).font(.system(size: 10.5, weight: .semibold, design: .rounded))
                     .foregroundStyle(.white.opacity(0.45)).lineLimit(1).fixedSize()

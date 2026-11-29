@@ -83,3 +83,24 @@ def test_commands():
     assert s.hands_free is False and events(buf)[-1]["type"] == "settings"
     s.handle({"type": "undo"})
     assert s.requests.get_nowait() == ("__undo__", "button")
+
+
+def test_idle_speech_models_are_unloaded_to_free_memory():
+    import io
+
+    from onyx.server import Server
+
+    s = Server(io.StringIO())
+
+    class Voice:
+        speaking = False
+
+    s.asr, s.speaker = object(), Voice()
+    now = s.last_voice = s.last_spoke = 1000.0
+    assert s._unload_idle(now + 30) == []                       # recently used: kept
+    assert s._unload_idle(now + s.ASR_IDLE_S + 1) == ["speech recognition"]
+    assert s.asr is None and s.speaker is not None
+    s.speaker.speaking = True
+    assert s._unload_idle(now + s.VOICE_IDLE_S + 1) == []       # never mid-sentence
+    s.speaker.speaking = False
+    assert s._unload_idle(now + s.VOICE_IDLE_S + 1) == ["voice"] and s.speaker is None

@@ -79,12 +79,17 @@ def _speech(text):
     return np.interp(idx, np.arange(len(audio)), audio).astype(np.float32)
 
 
+_ASR = []
+
+
 def _server():
     _speech("check")  # skip before loading speech recognition (which may download a model) if there's no voice
     try:
         from onyx.voice.asr import Transcriber
 
-        asr = Transcriber()  # Parakeet if available, else Whisper
+        if not _ASR:  # one recogniser for all tests: loading a fresh one each time is slow and memory-hungry
+            _ASR.append(Transcriber())  # Parakeet if available, else Whisper
+        asr = _ASR[0]
     except Exception:
         pytest.skip("speech recognition model not downloaded")
     buf = io.StringIO()
@@ -107,9 +112,10 @@ def _feed(s, audio, realtime=False, pace=0.01):
 
 def test_wake_word_request_end_to_end():
     s, buf = _server()
+    speech = _speech("Onyx, what's on my calendar today?")
     t = threading.Thread(target=s._duplex, daemon=True)
     t.start()
-    _feed(s, _speech("Onyx, what's on my calendar today?"))
+    _feed(s, speech)
     item = s.requests.get(timeout=30)
     s.audio.ready = False
     assert item[1] == "voice" and "calendar" in item[0].lower()
@@ -129,9 +135,10 @@ def test_barge_in_stops_onyx_mid_sentence():
             self.speaking = False
 
     s.speaker = TalkingSpeaker()
+    speech = _speech("Wait, stop. Open Spotify instead.")
     t = threading.Thread(target=s._duplex, daemon=True)
     t.start()
-    _feed(s, _speech("Wait, stop. Open Spotify instead."), realtime=True)
+    _feed(s, speech, realtime=True)
     item = s.requests.get(timeout=30)
     s.audio.ready = False
     assert s.speaker.stopped
@@ -143,10 +150,11 @@ def test_barge_in_stops_onyx_mid_sentence():
 def test_hold_to_talk_streams_live_captions_then_sends_on_release():
     s, buf = _server()
     s.hands_free = False  # no wake word: the held key is what addresses ONYX
+    speech = _speech("Open Safari and search for the weather in Pune.")
     t = threading.Thread(target=s._duplex, daemon=True)
     t.start()
     s.handle({"type": "ptt_start"})
-    _feed(s, _speech("Open Safari and search for the weather in Pune."), realtime=True, pace=0.05)
+    _feed(s, speech, realtime=True, pace=0.05)
     time.sleep(0.4)  # a pause while the key is still held does not end the request
     assert s.requests.empty()
     s.handle({"type": "ptt_end"})
@@ -164,10 +172,11 @@ def test_dictation_types_cleaned_text_instead_of_asking(monkeypatch):
     monkeypatch.setattr("onyx.voice.dictation.insert", lambda text: typed.append(text) or "ok")
     s, buf = _server()
     s.hands_free = False
+    speech = _speech("Um, I will be there at five, actually make that six.")
     t = threading.Thread(target=s._duplex, daemon=True)
     t.start()
     s.handle({"type": "dictate_start"})
-    _feed(s, _speech("Um, I will be there at five, actually make that six."), realtime=True, pace=0.02)
+    _feed(s, speech, realtime=True, pace=0.02)
     s.handle({"type": "dictate_end"})
     deadline = time.time() + 30
     while not typed and time.time() < deadline:

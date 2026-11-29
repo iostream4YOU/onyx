@@ -27,7 +27,8 @@ def _common_prefix(a: list[int], b: list[int]) -> int:
 
 
 class MLXModel:
-    def __init__(self, repo: str, max_tokens: int = 400, temperature: float = 0.3, adapter_path: str | None = None) -> None:
+    def __init__(self, repo: str, max_tokens: int = 400, temperature: float = 0.3, adapter_path: str | None = None,
+                 kv_bits: int = 8) -> None:
         import mlx.core as mx
         from mlx_lm import load
         from mlx_lm.models.cache import make_prompt_cache
@@ -44,6 +45,20 @@ class MLXModel:
         self.last_prefill_from_disk = False
         self.sampler = make_sampler(temp=temperature, top_p=0.8, top_k=20)
         self._lock = threading.RLock()  # one generation (or warm-up) at a time
+        # 8-bit KV cache: the ~6k-token prompt cache drops from ~0.9 GB to ~0.5 GB. 0 keeps 16-bit.
+        self.kv_bits = kv_bits or None
+        self.kv_group = 64
+
+    def _quantize_cache(self) -> None:
+        if self.kv_bits:
+            self.cache = [c.to_quantized(group_size=self.kv_group, bits=self.kv_bits)
+                          if hasattr(c, "to_quantized") and getattr(c, "offset", 0) > 0 else c for c in self.cache]
+
+    def memory(self) -> dict:
+        """MLX memory in MB: live arrays, the allocator's reusable buffer cache, and the peak."""
+        mx = self._mx
+        return {"active": round(mx.get_active_memory() / 1e6), "cache": round(mx.get_cache_memory() / 1e6),
+                "peak": round(mx.get_peak_memory() / 1e6)}
 
     def warm(self) -> float:
         """Page the model back into memory before it's needed.
@@ -113,7 +128,7 @@ class MLXModel:
         mx = self._mx
         t0 = time.perf_counter()
         tokens = self.encode(self.render(messages, tools, add_generation_prompt=False))
-        key = hashlib.sha256((self.name + "|" + ",".join(map(str, tokens))).encode()).hexdigest()[:16]
+        key = hashlib.sha256((self.name + f"|kv{self.kv_bits or 16}|" + ",".join(map(str, tokens))).encode()).hexdigest()[:16]
         path = Path(cache_dir) / f"prefix-{key}.safetensors" if cache_dir else None
 
         loaded = False
@@ -130,6 +145,8 @@ class MLXModel:
                 self.model(mx.array(tokens[i : i + 512])[None], cache=self.cache)
                 mx.eval([c.state for c in self.cache])
             self.cached_tokens = tokens
+            self._quantize_cache()
+            mx.eval([c.state for c in self.cache])
             if path is not None:
                 try:
                     path.parent.mkdir(parents=True, exist_ok=True)
@@ -178,6 +195,9 @@ class MLXModel:
                 max_tokens=max_tokens or self.max_tokens,
                 sampler=self.sampler,
                 prompt_cache=self.cache,
+                kv_bits=self.kv_bits,
+                kv_group_size=self.kv_group,
+                quantized_kv_start=0,
             ):
                 if first is None:
                     first = time.perf_counter()
