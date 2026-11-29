@@ -145,7 +145,12 @@ struct LiveActivity: View {
 
     var body: some View {
         HStack {
-            Orb(state: model.state, level: model.level, size: 16).padding(.leading, 6)
+            if model.state == "teaching" {
+                Circle().fill(Color.red).frame(width: 10, height: 10).padding(.leading, 9)
+                    .shadow(color: .red.opacity(0.8), radius: 4)
+            } else {
+                Orb(state: model.state, level: model.level, size: 16).padding(.leading, 6)
+            }
             Spacer()
             if model.state == "thinking" || model.state == "transcribing" {
                 ProgressView().controlSize(.small).scaleEffect(0.7).padding(.trailing, 8)
@@ -167,16 +172,42 @@ struct ExpandedView: View {
         VStack(alignment: .leading, spacing: 10) {
             Header(model: model)
             Divider().overlay(Color.white.opacity(0.08))
+            if model.state == "teaching" {
+                TeachBanner(model: model).transition(.move(edge: .top).combined(with: .opacity))
+            }
             Conversation(model: model)
             if let c = model.confirm {
                 ConfirmCard(request: c, model: model)
                     .transition(.move(edge: .bottom).combined(with: .opacity))
             }
+            if !model.pending.isEmpty {
+                PendingAttachments(model: model).transition(.opacity)
+            }
             InputBar(model: model, focused: $focused)
         }
         .foregroundStyle(.white)
         .animation(.easeOut(duration: 0.2), value: model.confirm?.id)
+        .animation(.easeOut(duration: 0.2), value: model.pending)
+        .animation(.easeOut(duration: 0.2), value: model.state)
+        .overlay {
+            if model.dropTargeted {
+                RoundedRectangle(cornerRadius: 18)
+                    .strokeBorder(style: StrokeStyle(lineWidth: 2, dash: [6, 5]))
+                    .foregroundStyle(Color(red: 0.35, green: 0.85, blue: 1))
+                    .background(RoundedRectangle(cornerRadius: 18).fill(Color.black.opacity(0.75)))
+                    .overlay(Label("Drop to attach", systemImage: "doc.badge.plus").font(.system(size: 15, weight: .semibold)))
+            }
+        }
+        .onDrop(of: [.fileURL], isTargeted: $model.dropTargeted) { providers in
+            for p in providers {
+                _ = p.loadObject(ofClass: URL.self) { url, _ in
+                    if let url { DispatchQueue.main.async { model.attach([url]) } }
+                }
+            }
+            return true
+        }
         .onAppear { if model.wantsFocus { DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { focused = true } } }
+        .onChange(of: model.expanded) { open in if open && model.wantsFocus { focused = true } }
     }
 }
 
@@ -184,11 +215,11 @@ struct Header: View {
     @ObservedObject var model: OnyxModel
 
     var body: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: 8) {
             Orb(state: model.state, level: model.level, size: 24)
             VStack(alignment: .leading, spacing: 1) {
                 Text("ONYX").font(.system(size: 13, weight: .heavy, design: .rounded)).tracking(3)
-                Text(model.stateLabel).font(.system(size: 11)).foregroundStyle(.white.opacity(0.55))
+                Text(model.stateLabel).font(.system(size: 11)).foregroundStyle(.white.opacity(0.55)).lineLimit(1)
             }
             Spacer()
             IconToggle(symbolOn: "waveform.circle.fill", symbolOff: "waveform.circle", on: model.handsFree,
@@ -203,7 +234,16 @@ struct Header: View {
                        help: model.screenOn ? "Seeing your screen live" : "Not looking at your screen") {
                 model.setToggle("screen", !model.screenOn)
             }
+            IconToggle(symbolOn: "brain.head.profile.fill", symbolOff: "brain.head.profile", on: model.learning,
+                       help: model.learning ? "Learning from your requests (stays on this Mac)" : "Self-learning off") {
+                model.setToggle("learning", !model.learning)
+            }
+            IconToggle(symbolOn: "record.circle.fill", symbolOff: "record.circle", on: model.state == "teaching",
+                       help: model.state == "teaching" ? "Stop and save the skill" : "Teach ONYX a task by doing it once") {
+                model.teach(model.state != "teaching")
+            }
             IconButton(symbol: "arrow.uturn.backward", help: "Undo ONYX's last change") { model.undo() }
+            IconButton(symbol: "trash", help: "Clear the conversation (⌘K)") { model.clearConversation() }
             IconButton(symbol: "xmark", help: "Close (Esc)") { model.collapse() }
         }
     }
@@ -212,14 +252,17 @@ struct Header: View {
 struct IconToggle: View {
     var symbolOn: String, symbolOff: String, on: Bool, help: String
     var action: () -> Void
+    private let hover = State(initialValue: false)
     var body: some View {
         Button(action: action) {
             Image(systemName: on ? symbolOn : symbolOff)
                 .font(.system(size: 14, weight: .medium))
-                .foregroundStyle(on ? Color(red: 0.35, green: 0.85, blue: 1) : .white.opacity(0.35))
+                .foregroundStyle(on ? Color(red: 0.35, green: 0.85, blue: 1) : .white.opacity(hover.wrappedValue ? 0.7 : 0.35))
                 .frame(width: 24, height: 24)
+                .background(Circle().fill(Color.white.opacity(hover.wrappedValue ? 0.08 : 0)))
         }
         .buttonStyle(.plain)
+        .onHover { hover.wrappedValue = $0 }
         .help(help)
     }
 }
@@ -227,65 +270,77 @@ struct IconToggle: View {
 struct IconButton: View {
     var symbol: String, help: String
     var action: () -> Void
+    private let hover = State(initialValue: false)
     var body: some View {
         Button(action: action) {
             Image(systemName: symbol)
                 .font(.system(size: 12, weight: .semibold))
-                .foregroundStyle(.white.opacity(0.55))
+                .foregroundStyle(.white.opacity(hover.wrappedValue ? 0.9 : 0.55))
                 .frame(width: 24, height: 24)
-                .background(Circle().fill(Color.white.opacity(0.07)))
+                .background(Circle().fill(Color.white.opacity(hover.wrappedValue ? 0.14 : 0.07)))
         }
         .buttonStyle(.plain)
+        .onHover { hover.wrappedValue = $0 }
         .help(help)
+    }
+}
+
+struct TeachBanner: View {
+    @ObservedObject var model: OnyxModel
+    var body: some View {
+        HStack(spacing: 10) {
+            Circle().fill(Color.red).frame(width: 9, height: 9)
+            VStack(alignment: .leading, spacing: 1) {
+                Text("Watching you work").font(.system(size: 13, weight: .semibold))
+                Text("Do the task once. Say “Onyx, done” or press Save.").font(.system(size: 11)).foregroundStyle(.white.opacity(0.55))
+            }
+            Spacer()
+            Text("\(model.teachSteps) steps").font(.system(size: 11, design: .monospaced)).foregroundStyle(.white.opacity(0.6))
+            Button("Save skill") { model.teach(false) }
+                .buttonStyle(.plain).font(.system(size: 12, weight: .bold)).foregroundStyle(.black)
+                .padding(.horizontal, 12).padding(.vertical, 6).background(Capsule().fill(Color.white))
+        }
+        .padding(10)
+        .background(RoundedRectangle(cornerRadius: 12).fill(Color.red.opacity(0.12)))
+        .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.red.opacity(0.4), lineWidth: 1))
     }
 }
 
 struct Conversation: View {
     @ObservedObject var model: OnyxModel
-    private let suggestions = ["What's on my screen?", "What's on my calendar today?", "Set a 10 minute timer", "Summarize this page"]
+    private let suggestions = ["What's on my screen?", "Summarize this PDF", "What's on my calendar today?", "Search the best ramen in Tokyo on Brave"]
 
     var body: some View {
         ScrollViewReader { proxy in
             ScrollView(.vertical, showsIndicators: false) {
-                VStack(alignment: .leading, spacing: 10) {
+                VStack(alignment: .leading, spacing: 14) {
                     if !model.ready {
                         Label(model.errorText.isEmpty ? "\(model.stateLabel)…" : model.errorText,
                               systemImage: model.errorText.isEmpty ? "hourglass" : "exclamationmark.triangle.fill")
                             .font(.system(size: 13)).foregroundStyle(.white.opacity(0.7))
-                    } else if model.request.isEmpty && model.state != "listening" {
-                        Text("Say “Onyx…”, type below, or try:")
+                    } else if model.turns.isEmpty && model.state != "listening" {
+                        Text(model.duplex ? "Say “Onyx…” (and talk over it any time), type, drop a file, or try:"
+                                          : "Say “Onyx…”, type, drop a file, or try:")
                             .font(.system(size: 13)).foregroundStyle(.white.opacity(0.5))
                         FlowRow(items: suggestions) { s in
-                            Button { model.ask(s) } label: {
-                                Text(s).font(.system(size: 12)).padding(.horizontal, 10).padding(.vertical, 5)
-                                    .background(Capsule().fill(Color.white.opacity(0.08)))
-                            }.buttonStyle(.plain)
+                            ChipButton(title: s) { model.ask(s) }
                         }
                     }
-                    if model.state == "listening" && model.request.isEmpty {
+                    ForEach(model.turns) { turn in
+                        TurnView(turn: turn, live: turn.id == model.current?.id, model: model)
+                    }
+                    if model.state == "reading" {
+                        ForEach(Array(model.uploads.keys.sorted()), id: \.self) { name in
+                            Label("\(name) · \(model.uploads[name]?.0 ?? "")", systemImage: "doc.text.magnifyingglass")
+                                .font(.system(size: 12)).foregroundStyle(.white.opacity(0.6))
+                        }
+                    }
+                    if model.state == "listening" {
                         HStack(spacing: 10) {
                             Waveform(state: "listening", level: model.level, bars: 9)
-                            Text("Listening…").font(.system(size: 13)).foregroundStyle(.white.opacity(0.6))
+                            Text(model.heard.isEmpty ? "Listening…" : model.heard)
+                                .font(.system(size: 13)).foregroundStyle(.white.opacity(0.6))
                         }
-                    }
-                    if !model.request.isEmpty {
-                        HStack(alignment: .top, spacing: 8) {
-                            Image(systemName: model.source == "voice" ? "mic.fill" : "keyboard")
-                                .font(.system(size: 11)).foregroundStyle(.white.opacity(0.4)).padding(.top, 2)
-                            Text(model.request).font(.system(size: 13, weight: .medium)).foregroundStyle(.white.opacity(0.75))
-                        }
-                    }
-                    if !model.tools.isEmpty {
-                        FlowRow(items: model.tools) { ToolChipView(chip: $0) }
-                    }
-                    if !model.answer.isEmpty {
-                        Text(model.answer)
-                            .font(.system(size: 15))
-                            .lineSpacing(2)
-                            .textSelection(.enabled)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                    } else if model.state == "thinking" {
-                        ThinkingDots()
                     }
                     if !model.errorText.isEmpty && model.ready {
                         Label(model.errorText, systemImage: "exclamationmark.triangle.fill")
@@ -295,10 +350,83 @@ struct Conversation: View {
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .onChange(of: model.answer) { _ in proxy.scrollTo("end", anchor: .bottom) }
-            .onChange(of: model.tools.count) { _ in proxy.scrollTo("end", anchor: .bottom) }
+            .onChange(of: model.current?.answer) { _ in proxy.scrollTo("end", anchor: .bottom) }
+            .onChange(of: model.turns.count) { _ in withAnimation { proxy.scrollTo("end", anchor: .bottom) } }
+            .onChange(of: model.current?.tools.count) { _ in proxy.scrollTo("end", anchor: .bottom) }
         }
         .frame(maxHeight: .infinity, alignment: .top)
+    }
+}
+
+struct TurnView: View {
+    var turn: Turn
+    var live: Bool
+    @ObservedObject var model: OnyxModel
+    private let hover = State(initialValue: false)
+    private let copied = State(initialValue: false)
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            HStack(alignment: .top, spacing: 8) {
+                Image(systemName: turn.source == "voice" ? "mic.fill" : "keyboard")
+                    .font(.system(size: 11)).foregroundStyle(.white.opacity(0.4)).padding(.top, 2)
+                Text(turn.request).font(.system(size: 13, weight: .medium)).foregroundStyle(.white.opacity(0.75))
+                    .textSelection(.enabled)
+            }
+            if !turn.files.isEmpty {
+                FlowRow(items: turn.files) { name in
+                    Label(name, systemImage: "paperclip").font(.system(size: 11)).foregroundStyle(.white.opacity(0.6))
+                        .padding(.horizontal, 8).padding(.vertical, 3).background(Capsule().fill(Color.white.opacity(0.07)))
+                }
+            }
+            if !turn.tools.isEmpty {
+                FlowRow(items: turn.tools) { ToolChipView(chip: $0) }
+            }
+            if !turn.answer.isEmpty {
+                HStack(alignment: .top, spacing: 6) {
+                    Text(turn.answer)
+                        .font(.system(size: live ? 15 : 14))
+                        .foregroundStyle(.white.opacity(live ? 1 : 0.8))
+                        .lineSpacing(2)
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    if hover.wrappedValue && turn.status == "done" {
+                        Button {
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(turn.answer, forType: .string)
+                            copied.wrappedValue = true
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { copied.wrappedValue = false }
+                        } label: {
+                            Image(systemName: copied.wrappedValue ? "checkmark" : "doc.on.doc").font(.system(size: 11))
+                                .foregroundStyle(.white.opacity(0.6))
+                        }.buttonStyle(.plain).help("Copy")
+                    }
+                }
+            } else if turn.status == "working" && live && model.state == "thinking" {
+                ThinkingDots()
+            }
+            if turn.status == "stopped" {
+                Label("Stopped: you started talking", systemImage: "hand.raised").font(.system(size: 11)).foregroundStyle(.white.opacity(0.45))
+            } else if !turn.footnote.isEmpty && hover.wrappedValue {
+                Text(turn.footnote).font(.system(size: 10)).foregroundStyle(.white.opacity(0.35))
+            }
+        }
+        .onHover { hover.wrappedValue = $0 }
+        .padding(.bottom, 2)
+    }
+}
+
+struct ChipButton: View {
+    var title: String
+    var action: () -> Void
+    private let hover = State(initialValue: false)
+    var body: some View {
+        Button(action: action) {
+            Text(title).font(.system(size: 12)).padding(.horizontal, 10).padding(.vertical, 5)
+                .background(Capsule().fill(Color.white.opacity(hover.wrappedValue ? 0.15 : 0.08)))
+        }
+        .buttonStyle(.plain)
+        .onHover { hover.wrappedValue = $0 }
     }
 }
 
@@ -330,6 +458,37 @@ struct ToolChipView: View {
     private var tint: Color { chip.risk >= 2 ? .yellow : chip.risk == 1 ? Color(red: 0.3, green: 0.8, blue: 1) : .white }
 }
 
+struct PendingAttachments: View {
+    @ObservedObject var model: OnyxModel
+    var body: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                ForEach(model.pending) { a in
+                    HStack(spacing: 6) {
+                        Thumbnail(path: a.path, isImage: a.isImage).frame(width: 26, height: 26)
+                        Text(a.name).font(.system(size: 11, weight: .medium)).lineLimit(1).frame(maxWidth: 150, alignment: .leading)
+                        Button { model.removePending(a) } label: {
+                            Image(systemName: "xmark.circle.fill").font(.system(size: 12)).foregroundStyle(.white.opacity(0.5))
+                        }.buttonStyle(.plain).help("Remove")
+                    }
+                    .padding(.leading, 4).padding(.trailing, 8).padding(.vertical, 4)
+                    .background(RoundedRectangle(cornerRadius: 10).fill(Color.white.opacity(0.08)))
+                }
+            }
+        }
+    }
+}
+
+struct Thumbnail: View {
+    var path: String
+    var isImage: Bool
+    var body: some View {
+        let image: NSImage = (isImage ? NSImage(contentsOfFile: path) : nil) ?? NSWorkspace.shared.icon(forFile: path)
+        Image(nsImage: image).resizable().aspectRatio(contentMode: isImage ? .fill : .fit)
+            .clipShape(RoundedRectangle(cornerRadius: 6))
+    }
+}
+
 struct ConfirmCard: View {
     var request: ConfirmRequest
     @ObservedObject var model: OnyxModel
@@ -339,13 +498,15 @@ struct ConfirmCard: View {
             Image(systemName: "hand.raised.fill").font(.system(size: 18)).foregroundStyle(.yellow)
             VStack(alignment: .leading, spacing: 2) {
                 Text("Allow ONYX to \(request.what)?").font(.system(size: 13, weight: .semibold)).lineLimit(3)
-                Text("Asking because \(request.why).").font(.system(size: 11)).foregroundStyle(.white.opacity(0.5)).lineLimit(2)
+                Text("Asking because \(request.why). You can also say yes or no.")
+                    .font(.system(size: 11)).foregroundStyle(.white.opacity(0.5)).lineLimit(2)
             }
             Spacer(minLength: 8)
             Button("Deny") { model.reply(false) }
                 .buttonStyle(.plain).font(.system(size: 12, weight: .semibold))
                 .padding(.horizontal, 12).padding(.vertical, 6)
                 .background(Capsule().fill(Color.white.opacity(0.12)))
+                .keyboardShortcut(.cancelAction)
             Button("Allow") { model.reply(true) }
                 .buttonStyle(.plain).font(.system(size: 12, weight: .bold)).foregroundStyle(.black)
                 .padding(.horizontal, 14).padding(.vertical, 6)
@@ -363,28 +524,36 @@ struct InputBar: View {
 
     var body: some View {
         HStack(spacing: 10) {
-            Image(systemName: "sparkle").font(.system(size: 12)).foregroundStyle(.white.opacity(0.4))
-            TextField("Ask ONYX anything…", text: $model.input)
+            Button { model.choose() } label: {
+                Image(systemName: "plus").font(.system(size: 13, weight: .bold)).foregroundStyle(.white.opacity(0.8))
+                    .frame(width: 26, height: 26).background(Circle().fill(Color.white.opacity(0.1)))
+            }
+            .buttonStyle(.plain)
+            .help("Attach a PDF, image or document (or drag it here, or paste with ⌘V)")
+            .disabled(!model.ready)
+            TextField(model.pending.isEmpty ? "Ask ONYX anything…" : "Ask about the attached file…", text: $model.input)
                 .textFieldStyle(.plain)
                 .font(.system(size: 14))
                 .focused(focused)
                 .onSubmit { model.submit() }
                 .disabled(!model.ready)
             if model.state == "speaking" {
-                IconButton(symbol: "stop.fill", help: "Stop talking") { model.stopSpeaking() }
+                IconButton(symbol: "stop.fill", help: "Stop talking (or just start talking)") { model.stopSpeaking() }
             }
-            Button { model.listen() } label: {
-                Image(systemName: model.state == "listening" ? "waveform" : "mic.fill")
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(model.state == "listening" ? .black : .white)
+            Button { model.input.isEmpty && model.pending.isEmpty ? model.listen() : model.submit() } label: {
+                Image(systemName: model.input.isEmpty && model.pending.isEmpty
+                      ? (model.state == "listening" ? "waveform" : "mic.fill") : "arrow.up")
+                    .font(.system(size: 13, weight: .bold))
+                    .foregroundStyle(model.state == "listening" || !(model.input.isEmpty && model.pending.isEmpty) ? .black : .white)
                     .frame(width: 30, height: 30)
-                    .background(Circle().fill(model.state == "listening" ? Color(red: 0.35, green: 0.85, blue: 1) : Color.white.opacity(0.12)))
+                    .background(Circle().fill(model.state == "listening" || !(model.input.isEmpty && model.pending.isEmpty)
+                                              ? Color(red: 0.35, green: 0.85, blue: 1) : Color.white.opacity(0.12)))
             }
             .buttonStyle(.plain)
             .disabled(!model.ready)
-            .help("Talk to ONYX")
+            .help(model.input.isEmpty && model.pending.isEmpty ? "Talk to ONYX" : "Send (Return)")
         }
-        .padding(.horizontal, 12).padding(.vertical, 6)
+        .padding(.horizontal, 10).padding(.vertical, 6)
         .background(RoundedRectangle(cornerRadius: 16).fill(Color.white.opacity(0.07)))
         .overlay(alignment: .bottomTrailing) {
             if !model.footnote.isEmpty || !model.stats.isEmpty {

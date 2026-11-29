@@ -17,6 +17,7 @@ def load_all() -> ToolRegistry:
         screen,
         shell,
         shortcuts,
+        skills_tools,
         system,
         ui,
         undo_tools,

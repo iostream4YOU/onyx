@@ -44,6 +44,7 @@ import uuid
 YES = re.compile(r"\b(yes|yeah|yep|yup|sure|do it|go ahead|confirm|okay|ok|send it|please do|allow)\b", re.I)
 NO = re.compile(r"\b(no|nope|don't|do not|stop|cancel|never mind|wait|deny)\b", re.I)
 NAME = "ONYX"
+DONE = re.compile(r"\b(done|finished|that's it|that is it|stop (recording|watching)|save (it|the skill))\b", re.I)
 
 
 def protocol_stream():
@@ -85,6 +86,9 @@ class Server:
         self.audio = AppAudio(self.send)  # echo-cancelled mic + playback through the app
         self.cancel = threading.Event()  # set when the user talks over a request in progress
         self.panel_open = False
+        from onyx import settings
+
+        self.learning = bool(settings.get("learning", False))  # keep successful requests to learn from
 
     # ------------------------------------------------------------------ output
 
@@ -124,7 +128,7 @@ class Server:
             sp._output = lambda a, sr, c: self.audio.play(a, sr, c) if self.audio.ready else sp.play_local(a, sr, c)
             screen = self._start_screen()
             self.send("ready", name=NAME, model=self.cfg.model.split("/")[-1], tools=len(self.agent.tools),
-                      screen=screen, hands_free=self.hands_free, speak=self.speak)
+                      screen=screen, hands_free=self.hands_free, speak=self.speak, learning=self.learning)
             self.set_state("idle")
             threading.Thread(target=self._worker, daemon=True, name="onyx-agent").start()
             threading.Thread(target=self._listener, daemon=True, name="onyx-listen").start()
@@ -178,6 +182,16 @@ class Server:
             self.audio.ready = False
         elif t == "panel":
             self.panel_open = bool(cmd.get("open"))
+        elif t == "teach_start":
+            threading.Thread(target=self.teach_start, daemon=True).start()
+        elif t == "teach_stop":
+            threading.Thread(target=self.teach_stop, daemon=True).start()
+        elif t == "reset":
+            from onyx import runtime
+
+            if self.agent:
+                self.agent.reset()
+            runtime.attachments().clear()
         elif t == "confirm_reply":
             self.answer_confirm(str(cmd.get("id")), bool(cmd.get("approve")))
         elif t == "stop":
@@ -193,6 +207,11 @@ class Server:
                 self.speak = val
                 if not val and self.speaker:
                     self.speaker.stop()
+            elif key == "learning":
+                from onyx import settings
+
+                self.learning = val
+                settings.save("learning", val)
             elif key == "screen":
                 from onyx.vision.live import get_watcher
 
@@ -207,7 +226,8 @@ class Server:
     def send_settings(self) -> None:
         from onyx.vision.live import get_watcher
 
-        self.send("settings", hands_free=self.hands_free, speak=self.speak, screen=get_watcher().running)
+        self.send("settings", hands_free=self.hands_free, speak=self.speak, screen=get_watcher().running,
+                  learning=self.learning)
 
     # ------------------------------------------------------------------ agent
 
@@ -229,7 +249,9 @@ class Server:
                 self.send("error", message=str(e))
             finally:
                 self.busy.clear()
-                self.set_state("idle")
+                from onyx.tools import skills_tools
+
+                self.set_state("teaching" if skills_tools.is_recording() else "idle")
 
     def ingest(self, files: list[str]) -> None:
         """Read attached files before answering; the app shows progress on each file's chip."""
@@ -472,6 +494,13 @@ class Server:
             if engaged and not self.busy.is_set():
                 self.set_state("idle")
             return
+        from onyx.tools import skills_tools
+
+        if skills_tools.is_recording():  # "Onyx, done" ends a teach session
+            said = strip_wake_word(text, self.cfg.wake_words)
+            if said is not None and (said == "" or DONE.search(said)):
+                self.teach_stop()
+            return
         if self.confirms:  # answering an approval out loud
             cid = next(iter(self.confirms))
             self.send("heard", text=text)
@@ -496,6 +525,44 @@ class Server:
             self.send("wake")
         self.send("heard", text=request)
         self.requests.put((request, "voice"))
+
+    # ------------------------------------------------------------------ teach mode
+
+    def teach_start(self, name: str = "") -> None:
+        from onyx.tools import skills_tools
+
+        try:
+            skills_tools.start_recording(name, on_step=lambda steps: self.send("teach", steps=len(steps)))
+        except PermissionError as e:
+            self.send("error", message=str(e))
+            return
+        self.send("teach", steps=0)
+        self.set_state("teaching")
+        if self.speak and self.speaker:
+            self.speaker.say("Watching. Do it once, then say Onyx, done.")
+
+    def teach_stop(self) -> None:
+        from onyx.teach.skills import describe, slug
+        from onyx.tools import skills_tools
+
+        rec = skills_tools._session.get("recorder")
+        raw = list(rec.steps) if rec else []
+        apps = [s["app"] for s in raw if s.get("app")]
+        labels = [s["label"] for s in raw if s.get("action") == "click" and s.get("label")]
+        guess = " ".join(([apps[0]] if apps else []) + labels[-2:]) or "my task"
+        skill = skills_tools.stop_recording(skills_tools._session.get("name") or guess)
+        self.send("request", text="Save what I just did as a skill", source="button")
+        if skill is None or not skill.steps:
+            msg = "I didn't see any steps I could repeat, so I didn't save a skill."
+        else:
+            params = f" Fill-in parts: {', '.join(skill.params)}." if skill.params else ""
+            msg = (f"Learned “{skill.name}” with {len(skill.steps)} steps.{params} "
+                   f"Say “Onyx, run {skill.name.replace('_', ' ')}” any time.\n\n{describe(skill)}")
+        self.send("answer", text=msg, ms=0, steps=0, ttft=0)
+        self.set_state("idle")
+        if self.speak and self.speaker:
+            self.speaker.say(msg.split("\n")[0])
+        _ = slug
 
     def _listen_for_command(self) -> None:
         self.set_state("listening")

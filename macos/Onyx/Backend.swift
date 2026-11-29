@@ -83,9 +83,15 @@ final class Backend {
         DispatchQueue.main.async { self.model.handle(event) }
     }
 
+    /// One writer at a time: mic audio arrives on the audio thread while commands come from the UI.
+    private let writeQueue = DispatchQueue(label: "onyx.backend.write")
+
     func send(_ command: [String: Any]) {
-        guard let input, let data = try? JSONSerialization.data(withJSONObject: command) else { return }
-        try? input.write(contentsOf: data + Data([0x0A]))
+        guard let data = try? JSONSerialization.data(withJSONObject: command) else { return }
+        writeQueue.async { [weak self] in
+            guard let input = self?.input else { return }
+            try? input.write(contentsOf: data + Data([0x0A]))
+        }
     }
 
     func stop() {

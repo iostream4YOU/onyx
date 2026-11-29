@@ -78,9 +78,22 @@ final class NotchController {
             let over = !self.model.expanded && self.notchHitRect.contains(NSEvent.mouseLocation)
             if over != self.model.peek { self.model.peek = over }
         }) { monitors.append(m) }
+        // Dragging a file onto the closed notch opens the panel so it can be dropped there.
+        if let m = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDragged], handler: { [weak self] _ in
+            guard let self, !self.model.expanded else { return }
+            let p = NSEvent.mouseLocation
+            let near = self.notchHitRect.insetBy(dx: -40, dy: -30).contains(p)
+            let types = NSPasteboard(name: .drag).types ?? []
+            if near && types.contains(.fileURL) { self.model.expand(focus: false) }
+        }) { monitors.append(m) }
         // Escape closes the panel while it has focus.
         if let m = NSEvent.addLocalMonitorForEvents(matching: [.keyDown], handler: { [weak self] event in
-            if event.keyCode == 53, self?.model.expanded == true { self?.model.collapse(); return nil }
+            guard let self, self.model.expanded else { return event }
+            let cmd = event.modifierFlags.contains(.command)
+            if event.keyCode == 53 { self.model.collapse(); return nil }                  // Esc
+            if cmd && event.charactersIgnoringModifiers == "k" { self.model.clearConversation(); return nil }
+            if cmd && event.charactersIgnoringModifiers == "v" && self.model.pasteFromClipboard() { return nil }  // images/files
+            if cmd && event.charactersIgnoringModifiers == "o" { self.model.choose(); return nil }
             return event
         }) { monitors.append(m) }
 
