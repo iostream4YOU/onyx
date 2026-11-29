@@ -74,18 +74,36 @@ def record_real_turn(messages: list[dict], result) -> None:
         f.write(json.dumps({"messages": messages, "ts": time.time()}) + "\n")
 
 
-def selfplay(llm, tasks, log=print) -> list[list[dict]]:
+def selfplay(llm, tasks, log=print, temperature: float = 0.8, attempts: int = 2) -> list[list[dict]]:
+    """Rejection sampling: sample at a higher temperature, keep the first attempt that passes.
+
+    Attempts the grounding check had to fix by running the right read-only tool are kept too:
+    their conversation already reads "request -> right tool -> answer" (the refused draft was
+    removed), which is exactly what the model should learn to do on its own."""
+    from mlx_lm.sample_utils import make_sampler
+
     from onyx.bench.runner import run_task
 
     base = get_config()
+    saved = llm.sampler
+    llm.sampler = make_sampler(temp=temperature, top_p=0.95, top_k=40)
     kept = []
-    for i, t in enumerate(tasks, 1):
-        r = run_task(llm, t, base)
-        ok = r["passed"] and not r["regrounded"] and max(r["steps"] or [9]) <= 4
-        traj = _clean_trajectory(r["messages"]) if ok else None
-        if traj:
-            kept.append(traj)
-        log(f"  practice {i:>3}/{len(tasks)} {'kept' if traj else 'dropped'}  {t.id}")
+    try:
+        for i, t in enumerate(tasks, 1):
+            traj, how = None, "dropped"
+            for attempt in range(attempts):
+                r = run_task(llm, t, base)
+                if r["passed"] and max(r["steps"] or [9]) <= 4:
+                    traj = _clean_trajectory(r["messages"])
+                    if traj:
+                        how = "kept (self-corrected)" if r["regrounded"] else ("kept" if attempt == 0 else f"kept on try {attempt + 1}")
+                        break
+            if traj:
+                # Cases where the model's default was wrong are the most informative: weight them 3x.
+                kept.extend([traj] * (3 if how != "kept" else 1))
+            log(f"  practice {i:>3}/{len(tasks)} {how}  {t.id}")
+    finally:
+        llm.sampler = saved
     return kept
 
 

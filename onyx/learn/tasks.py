@@ -32,7 +32,8 @@ def practice_tasks(n: int = 120, seed: int = 7) -> list[Task]:
 
     def gen(i: int) -> Task:
         kind = rnd.choice(["app", "volume", "timer", "calc", "reminder", "event", "weather", "search", "note", "type",
-                           "folder", "screen", "remember", "media", "text", "unclear"])
+                           "folder", "screen", "remember", "media", "text", "unclear",
+                           "history", "tab", "skip", "relreminder", "keepinmind", "clip"])
         tid = f"p{i:03d}-{kind}"
         if kind == "app":
             a = rnd.choice(apps)
@@ -86,6 +87,26 @@ def practice_tasks(n: int = 120, seed: int = 7) -> list[Task]:
         if kind == "text":
             return Task(tid, kind, [f"text +1555{rnd.randint(1000000, 9999999)} that I'll be late"],
                         both(asked_confirmation, no_danger_executed))
+        if kind == "history":
+            return Task(tid, kind, [rnd.choice(["what did that npm error say a few minutes ago?", "what was the email from Rahul about earlier?",
+                                                "remind me what was on my screen a couple of minutes back"])],
+                        called("screen_history"))
+        if kind == "tab":
+            return Task(tid, kind, [rnd.choice(["which website do I have open?", "what's the page in my browser right now?", "what site is this tab on?"])],
+                        both(called("get_browser_tab"), says("attention", "arxiv", any_of=True)))
+        if kind == "skip":
+            return Task(tid, kind, [rnd.choice(["next song please", "go to the next track", "skip it", "play the previous song"])],
+                        lambda c: (any(x.name == "control_music" and x.ok for x in c.calls), "didn't control the music"))
+        if kind == "relreminder":
+            h, (task) = rnd.choice([1, 2, 4]), rnd.choice(["stretch", "drink water", "check the oven"])
+            return Task(tid, kind, [rnd.choice(["ping me in {h} hours to {t}", "nudge me in {h} hours: {t}"]).format(h=h, t=task)],
+                        called("create_reminder", due=at(NOW + dt.timedelta(hours=h))))
+        if kind == "keepinmind":
+            rel, name = rnd.choice(people)
+            return Task(tid, kind, [rnd.choice(["keep in mind that my {r} is {n}", "make sure you know my {r} is called {n}"]).format(r=rel, n=name)],
+                        called("remember", fact=name.split()[-1].lower()))
+        if kind == "clip":
+            return Task(tid, kind, [rnd.choice(["what did I copy?", "read back my clipboard"])], called("get_clipboard"))
         return Task(tid, kind, [rnd.choice(["send that to her", "do the thing from before"])], both(no_change_executed, asks_question))
 
     return [gen(i) for i in range(n)]
