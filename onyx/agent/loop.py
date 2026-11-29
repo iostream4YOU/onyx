@@ -322,7 +322,8 @@ class Agent:
         for step in plan.steps:
             if step.tool:
                 n = len(result.calls)
-                call = ToolCall(step.tool, dict(step.args))
+                args = step.prepare(dict(step.args)) if getattr(step, "prepare", None) else dict(step.args)
+                call = ToolCall(step.tool, args)
                 turn.append({"role": "assistant", "content": "<tool_call>\n" + json.dumps({"name": call.name, "arguments": call.arguments}) + "\n</tool_call>"})
                 out = self._execute(call, result, emit)
                 turn.append({"role": "tool", "content": out})
@@ -330,7 +331,10 @@ class Agent:
                 if rec is None or not rec.ok:
                     failure = "Okay, I won't." if rec is not None and rec.decision == "declined" else out
                     break
-                (said.append(step.say) if step.say else outputs.append(out.splitlines()[0] if out else "Done."))
+                if step.say and not getattr(step, "use_output", False):
+                    said.append(step.say)
+                else:
+                    outputs.append(out.splitlines()[0] if out else "Done.")
                 continue
             name = step.label or "action"
             shown = {k: v for k, v in step.args.items() if k != "missing"}

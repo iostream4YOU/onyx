@@ -31,6 +31,7 @@ Events (server -> app)
 from __future__ import annotations
 
 import json
+from pathlib import Path
 import os
 import queue
 import re
@@ -95,6 +96,8 @@ class Server:
         self._asr_lock = threading.Lock()
         self._speaker_lock = threading.Lock()
         self._last_warm = 0.0
+        self.fast_ctx: dict = {}  # what the last instant command adjusted ("it" in "max it out")
+        self._req_id = 0  # bumps with every request, so a stale spoken reply is dropped
         self.last_spoke = time.time()
         self._speaker_loading = threading.Event()
         from onyx import settings
@@ -143,6 +146,11 @@ class Server:
             self.agent = build_agent(self.confirm, self.cfg, lazy=True, on_model=lambda st: self.send("model", state=st),
                                      log=lambda msg: print(msg, file=sys.stderr, flush=True))
             self.agent.warmup(cache_dir=self.cfg.data_dir / "cache")
+            from onyx.tools.alarms import ALARMS
+
+            ALARMS.on_ring = self._alarm_ring
+            ALARMS.on_change = lambda upcoming: self.send("alarms", alarms=upcoming)
+            ALARMS.load()
             cache_dir = self.cfg.data_dir / "cache"
             if getattr(self.agent.llm, "loaded", True) is False and not any(cache_dir.glob("prefix-*.safetensors")):
                 # First launch (or a new model): build the prompt cache once in the background, so later
@@ -200,12 +208,26 @@ class Server:
         self.last_voice = time.time()
         return self.asr
 
+    def _alarm_ring(self, alarm: dict) -> None:
+        """An alarm went off: the notch shows it with Snooze and Stop while it rings."""
+        from onyx.tools.alarms import ALARMS
+
+        if self.speaker:
+            self.speaker.stop()
+        self.send("alarm", **alarm)
+
+        def done() -> None:
+            while ALARMS.ringing == alarm["id"]:
+                time.sleep(0.5)
+            self.send("alarm_done")
+        threading.Thread(target=done, daemon=True).start()
+
     def maybe_prewarm(self, text: str, why: str) -> None:
         """Load the model while the user is still talking or typing, but only if the request so far
         isn't an instant command (those never need it)."""
         from onyx.agent import fastpath
 
-        if len(text.split()) >= 3 and fastpath.parse(text, voice=True) is None:
+        if len(text.split()) >= 3 and fastpath.parse(text, voice=True, context=self.fast_ctx) is None:
             self.prewarm(why)
 
     def prewarm(self, why: str = "") -> None:
@@ -308,6 +330,14 @@ class Server:
             self.set_state("dictating" if self.ptt == "dictate" else "listening")
         elif t in ("ptt_end", "dictate_end"):
             self.ptt_release.set()
+        elif t in ("alarm_stop", "alarm_snooze"):
+            from onyx.tools.alarms import ALARMS
+
+            if t == "alarm_stop":
+                ALARMS.stop()
+            else:
+                ALARMS.snooze()
+            self.send("alarm_done")
         elif t == "ptt_cancel":  # the key was part of a shortcut, or only tapped: discard what was captured
             self.ptt_discard = True
             self.ptt_release.set()
@@ -373,8 +403,35 @@ class Server:
                 except Exception as e:
                     self.send("error", message=str(e))
             self.send_settings()
+        elif t == "ax_dump" and os.environ.get("ONYX_DEV") == "1":  # development: an app's accessibility tree
+            threading.Thread(target=self._ax_dump, args=(str(cmd.get("app", "")), str(cmd.get("out", ""))), daemon=True).start()
         elif t == "quit":
             self.quit.set()
+
+    def _ax_dump(self, app: str, out: str) -> None:
+        from onyx.tools.ui import _AS, _app_pid, _attr
+
+        AS = _AS()
+        pid, name = _app_pid(app)
+        root = AS.AXUIElementCreateApplication(pid)
+        win = _attr(root, "AXFocusedWindow") or ((_attr(root, "AXWindows") or [None])[0])
+        lines: list[str] = []
+
+        def walk(el, depth):
+            if depth > 30 or len(lines) > 3000:
+                return
+            role = _attr(el, "AXRole") or ""
+            bits = [f"{k}={str(_attr(el, k))[:60]!r}" for k in ("AXTitle", "AXDescription", "AXValue", "AXIdentifier", "AXSelected")
+                    if _attr(el, k) not in (None, "", False)]
+            acts = AS.AXUIElementCopyActionNames(el, None)
+            lines.append("  " * depth + role + " " + " ".join(bits) + (f" actions={list(acts[1])}" if acts and acts[1] else ""))
+            for k in _attr(el, "AXChildren") or []:
+                walk(k, depth + 1)
+
+        if win is not None:
+            walk(win, 0)
+        Path(out or "/tmp/onyx_ax.txt").write_text("\n".join(lines))
+        print(f"ax_dump: {len(lines)} lines -> {out}", file=sys.stderr, flush=True)
 
     def send_settings(self) -> None:
         from onyx.vision.live import get_watcher
@@ -431,6 +488,7 @@ class Server:
         from onyx.app import write_trace
 
         self.source = source
+        self._req_id += 1
         self.send("request", text=text if text != "__undo__" else "Undo the last action", source=source)
         # Only an already-loaded voice is used up front. Loading it (a few hundred MB) while the model
         # generates would make the two fight for memory on an 8 GB Mac; it loads after the answer instead.
@@ -465,7 +523,8 @@ class Server:
         # Instant commands: no model, results in milliseconds.
         from onyx.agent import fastpath
 
-        plan = fastpath.parse(text, voice=source in ("voice", "ptt")) if os.environ.get("ONYX_FAST", "1") != "0" else None
+        plan = (fastpath.parse(text, voice=source in ("voice", "ptt"), context=self.fast_ctx)
+                if os.environ.get("ONYX_FAST", "1") != "0" else None)
         if plan is not None:
             self.set_state("working", plan.steps[0].say if plan.steps[0].say else "")
             self.send("plan", steps=[s.say for s in plan.steps], summary=plan.summary)
@@ -475,15 +534,21 @@ class Server:
                 result = None
             if result is not None:
                 ok = all(c.ok for c in result.calls)
+                if ok and plan.context.get("setting"):
+                    self.fast_ctx = {"setting": plan.context["setting"], "steps": plan.context.get("steps")}
                 self.send("answer", text=result.text, ms=round(result.total_ms), steps=0, ttft=0, fast=True, ok=ok)
                 write_trace(text, result, {"mode": f"notch-{source}-fast"})
-                sp = self.speaker_soon(wait=6) if self.speak else None
-                if sp and result.text:
+                if self.speak and result.text:
+                    # Speak in the background: the next command shouldn't wait for this reply to finish
+                    # (a new request cuts it off anyway), nor for the voice to load the first time.
                     self.last_spoke = time.time()
-                    sp.say(result.text)
-                    if sp.speaking:
-                        self.set_state("speaking")
-                        sp.wait(30)
+                    rid = self._req_id
+
+                    def speak_later(reply: str = result.text) -> None:
+                        sp = self.speaker_soon(wait=6)
+                        if sp is not None and rid == self._req_id:  # nothing newer has started
+                            sp.say(reply)
+                    threading.Thread(target=speak_later, daemon=True, name="onyx-say").start()
                 self._follow_up(source)
                 return
 

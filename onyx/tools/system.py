@@ -42,7 +42,7 @@ def _battery() -> str:
 
 @tool()
 def get_system_status() -> str:
-    """Get battery level, volume, dark mode, free disk space and the current time."""
+    """Get battery level, volume, screen brightness, dark mode, free disk space and the current time."""
     parts = []
     try:
         parts.append(f"Battery {_battery()}")
@@ -50,6 +50,12 @@ def get_system_status() -> str:
         pass
     try:
         parts.append(f"Volume {_volume()}%")
+    except Exception:
+        pass
+    try:
+        from onyx.tools.display import brightness
+
+        parts.append(f"Brightness {brightness()}%")
     except Exception:
         pass
     parts.append(f"Dark mode {'on' if _dark_mode() else 'off'}")

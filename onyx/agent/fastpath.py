@@ -16,6 +16,7 @@ from __future__ import annotations
 import datetime as dt
 import re
 import urllib.parse
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Callable
 
@@ -50,12 +51,15 @@ class Step:
     args: dict = field(default_factory=dict)
     action: Callable[[dict], str] | None = None  # ...or a small built-in action, given args
     label: str = ""                # name shown on the action's chip
+    prepare: Callable[[dict], dict] | None = None  # works out the tool's args when the step runs
+    use_output: bool = False       # reply with what the tool reported (e.g. the real song title), not `say`
 
 
 @dataclass
 class Plan:
     steps: list[Step]
     reply: str = ""                # spoken/visible answer when the steps don't produce one
+    context: dict = field(default_factory=dict)  # what this plan adjusted, for follow-ups
 
     @property
     def summary(self) -> str:
@@ -128,23 +132,108 @@ def _time_clause(t: str) -> Step | None:
     return None
 
 
-def _volume_clause(t: str) -> Step | None:
-    m = re.fullmatch(r"(?:(?:set|turn|change|put|make)\s+(?:the\s+)?(?:volume|sound)\s+(?:to|at|up to|down to)\s+|"
-                     r"(?:volume|sound)\s+(?:to\s+|at\s+)?)(\d{1,3})(?:\s*(?:%|percent))?", t, re.I)
-    if m:
-        level = max(0, min(100, int(m.group(1))))
-        return Step(say=f"Volume {level}", tool="set_volume", args={"level": level})
-    up = re.fullmatch(r"(?:turn (?:it|the volume|the sound|the music) up|volume up|louder|make it louder|increase (?:the )?volume)", t, re.I)
-    down = re.fullmatch(r"(?:turn (?:it|the volume|the sound|the music) down|volume down|quieter|softer|make it quieter|"
-                        r"lower (?:the )?volume|decrease (?:the )?volume)", t, re.I)
-    if up or down:
-        from onyx.tools.system import _volume
+# ---------------------------------------------------------------- volume & brightness
 
-        try:
-            level = max(0, min(100, _volume() + (12 if up else -12)))
-        except Exception:
-            return None
-        return Step(say=f"Volume {level}", tool="set_volume", args={"level": level})
+# What "it" / "more" refer to: the last thing adjusted in this conversation (set by the server).
+_context: ContextVar[dict] = ContextVar("fastpath_context", default={})
+
+_UNIT = r"(?:units?|steps?|notch(?:es)?|levels?|bars?|clicks?|times?|ticks?|points?)"
+_AMOUNT = r"(\d{1,3}|an?|one|two|three|four|five|six|seven|eight|nine|ten|a couple(?: of)?|a few|couple(?: of)?)"
+_SETTINGS = {
+    "volume": r"(?:the\s+)?(?:volume|sound|audio)",
+    "brightness": r"(?:the\s+)?(?:screen\s+brightness|display\s+brightness|brightness|screen|display)",
+}
+_UP = r"(?:increase|raise|turn\s+up|bump\s+up|boost|crank\s+up|pump\s+up|up|higher)"
+_DOWN = r"(?:decrease|lower|reduce|turn\s+down|drop|cut|down|dim)"
+
+
+def _amount(x: str | None) -> float | None:
+    if not x:
+        return None
+    x = x.lower().strip()
+    if x.startswith(("a couple", "couple")):
+        return 2.0
+    if x == "a few":
+        return 3.0
+    return _num(x)
+
+
+def _level_step(setting: str, *, level: float | None = None, steps: float | None = None, percent: float | None = None) -> Step:
+    """A volume/brightness change. Relative changes are worked out when the step runs (from the
+    current value), so parsing a live caption never touches the Mac."""
+    from onyx.tools.display import STEPS
+
+    tool = "set_volume" if setting == "volume" else "set_brightness"
+
+    def prepare(args: dict) -> dict:
+        if level is not None:
+            return {"level": int(max(0, min(100, level)))}
+        if setting == "volume":
+            from onyx.tools.system import _volume as current
+        else:
+            from onyx.tools.display import brightness as current
+        delta = percent if percent is not None else (steps or 0) * 100 / STEPS
+        return {"level": int(max(0, min(100, round(current() + delta))))}
+
+    _context.get()["pending"] = {"setting": setting, "steps": steps if steps is not None else (percent / 100 * STEPS if percent else None)}
+    return Step(say="", tool=tool, args={"level": level} if level is not None else {}, prepare=prepare, label=setting)
+
+
+def _levels_clause(t: str) -> Step | None:
+    ctx = _context.get()
+    last = ctx.get("setting", "volume")
+    for setting, target in list(_SETTINGS.items()) + [("it", r"(?:it|that)")]:
+        name = last if setting == "it" else setting
+        # absolute: "set the volume to 30", "brightness 70%", "volume at 20 percent"
+        m = (re.fullmatch(rf"(?:set|turn|change|put|make|bring)\s+{target}\s+(?:to|at|up\s+to|down\s+to)\s+(\d{{1,3}})\s*(?:%|percent)?", t, re.I)
+             or (setting != "it" and re.fullmatch(rf"{target}\s+(?:to\s+|at\s+)?(\d{{1,3}})\s*(?:%|percent)?", t, re.I)))
+        if m:
+            return _level_step(name, level=float(m.group(1)))
+        # all the way: "max out the volume", "increase it to max", "full brightness", "turn the screen all the way down"
+        mx = r"(?:max(?:imum)?|full|the\s+max(?:imum)?|100\s*(?:%|percent)|highest|loudest|brightest|all\s+the\s+way(?:\s+up)?)"
+        mn = r"(?:min(?:imum)?|lowest|zero|0|the\s+lowest|all\s+the\s+way\s+down|quietest|dimmest|darkest)"
+        if (re.fullmatch(rf"(?:(?:set|turn|put|make|crank|increase|raise|bring|pump|max)\s+)?(?:up\s+)?{target}\s+(?:up\s+)?(?:to\s+)?(?:the\s+)?{mx}(?:\s+out)?", t, re.I)
+                or re.fullmatch(rf"max\s+(?:out\s+)?{target}(?:\s+out)?", t, re.I)
+                or (setting != "it" and re.fullmatch(rf"(?:full|max(?:imum)?)\s+{target}", t, re.I))):
+            return _level_step(name, level=100)
+        if (re.fullmatch(rf"(?:(?:set|turn|put|make|bring|lower|decrease|reduce|drop)\s+)?(?:down\s+)?{target}\s+(?:down\s+)?(?:to\s+)?(?:the\s+)?{mn}", t, re.I)
+                or (setting != "it" and re.fullmatch(rf"(?:min(?:imum)?|lowest)\s+{target}", t, re.I))):
+            return _level_step(name, level=0)
+        if re.fullmatch(rf"(?:set|turn|put|make)\s+{target}\s+(?:to\s+)?half(?:\s+way)?", t, re.I):
+            return _level_step(name, level=50)
+        # relative by an amount: "increase the brightness by 2 units", "turn it up 3 notches", "volume down by 10 percent"
+        for direction, verb in ((1, _UP), (-1, _DOWN)):
+            m = (re.fullmatch(rf"{verb}\s+{target}\s+(?:up\s+|down\s+)?(?:by\s+)?{_AMOUNT}\s*(?:more\s+)?({_UNIT}|%|percent)?(?:\s+more)?", t, re.I)
+                 or re.fullmatch(rf"(?:turn|make|put|move|bring)\s+{target}\s+(?:up|down)\s+(?:by\s+)?{_AMOUNT}\s*({_UNIT}|%|percent)?(?:\s+more)?", t, re.I)
+                 or (setting != "it" and re.fullmatch(rf"{target}\s+{'up' if direction > 0 else 'down'}\s+(?:by\s+)?{_AMOUNT}\s*({_UNIT}|%|percent)?", t, re.I)))
+            if m:
+                n = _amount(m.group(1))
+                if n is None:
+                    continue
+                if "down" in t.lower().split() and direction > 0 and re.match(r"(?:turn|make|put|move|bring)\b", t, re.I):
+                    direction = -1
+                unit = (m.group(2) or "").lower()
+                return _level_step(name, percent=direction * n) if unit in ("%", "percent") else _level_step(name, steps=direction * n)
+        # relative, no amount: "increase the volume", "turn it down", "make the screen brighter", "a bit louder"
+        for direction, verb in ((1, _UP), (-1, _DOWN)):
+            if re.fullmatch(rf"(?:{verb}\s+{target}(?:\s+(?:up|down))?|(?:turn|make)\s+{target}\s+{'up' if direction > 0 else 'down'}|{target}\s+{'up' if direction > 0 else 'down'})(?:\s+a\s+(?:bit|little))?", t, re.I):
+                return _level_step(name, steps=2 * direction)
+    bit = r"(?:a\s+(?:bit|little|tad)\s+|slightly\s+)"
+    much = r"(?:much|way|a\s+lot)\s+"
+    for setting, up_words, down_words in (("volume", "louder", "quieter|softer"), ("brightness", "brighter", "dimmer|darker")):
+        m = re.fullmatch(rf"(?:make\s+(?:it|the\s+\w+)\s+|turn\s+it\s+)?({bit}|{much})?({up_words}|{down_words})(?:\s+please)?", t, re.I)
+        if m:
+            k = 1 if m.group(1) and re.match(bit, m.group(1), re.I) else 4 if m.group(1) else 2
+            return _level_step(setting, steps=k if re.fullmatch(up_words, m.group(2), re.I) else -k)
+    if re.fullmatch(rf"(?:make\s+)?(?:the\s+)?screen\s+(brighter|dimmer|darker)|(?:dim|darken)\s+(?:the\s+)?(?:screen|display)", t, re.I):
+        return _level_step("brightness", steps=2 if "brighter" in t.lower() else -2)
+    # follow-ups: "more", "a bit more", "even more", "again", "less", "lower"
+    if ctx.get("setting") and ctx.get("steps"):
+        s = ctx["steps"]
+        if re.fullmatch(r"(?:a\s+(?:bit|little)\s+|even\s+|some\s+)?more|again|(?:do\s+it\s+)?again|keep\s+going|higher|up\s+more", t, re.I):
+            return _level_step(ctx["setting"], steps=(1 if "bit" in t or "little" in t else abs(s)) * (1 if s > 0 else -1))
+        if re.fullmatch(r"(?:a\s+(?:bit|little)\s+)?less|(?:a\s+bit\s+)?lower|back\s+down|too\s+much", t, re.I):
+            return _level_step(ctx["setting"], steps=-(1 if ("bit" in t or "little" in t or "too" in t) else max(1, abs(s) // 2)) * (1 if s > 0 else -1))
     if re.fullmatch(r"(?:mute|mute (?:it|the sound|the volume|my mac|the mac|audio)|be quiet|silence)", t, re.I):
         return Step(say="Muted", action=lambda a: _mute(True), label="mute")
     if re.fullmatch(r"unmute(?: (?:it|the sound|the volume|my mac|audio))?", t, re.I):
@@ -196,7 +285,7 @@ def _timer_clause(t: str) -> Step | None:
 def _music_clause(t: str) -> Step | None:
     pairs = [
         (r"(?:pause|stop)(?: the| my)?(?: music| song| track| playback| spotify| it)?", "pause", "Paused"),
-        (r"(?:play|resume|continue)(?: the| my)? (?:music|song|playback|spotify)|resume|unpause(?: the music)?|keep playing", "play", "Playing"),
+        (r"(?:play|resume|continue)(?: the| my)? (?:music|song|playback|spotify)|play|resume|unpause(?: the music)?|keep playing|play some music", "play", "Playing"),
         (r"(?:next|skip)(?: the| this)?(?: song| track| one)?(?: please)?|play the next (?:song|track)|skip it", "next", "Next track"),
         (r"(?:previous|last|go back(?: to the last)?|back)(?: song| track)?|play the (?:previous|last) (?:song|track)", "previous", "Previous track"),
     ]
@@ -398,8 +487,73 @@ def _reminder_clause(t: str) -> Step | None:
     return Step(say=f"Reminder set: {title}", tool="create_reminder", args={"title": title[0].upper() + title[1:], "due": when})
 
 
-CLAUSES = [_time_clause, _volume_clause, _mode_clause, _timer_clause, _music_clause, _first_result_clause,
-           _search_clause, _reminder_clause, _quit_clause, _open_clause]
+def _song_clause(t: str) -> Step | None:
+    """"play Blinding Lights on Apple Music", "play Kesariya by Arijit Singh", "play some lo-fi"."""
+    m = re.fullmatch(r"(?:play|put on|start playing|queue up)\s+(?:the\s+song\s+|the\s+track\s+|some\s+)?(.+?)"
+                     r"(?:\s+(?:on|in|using|with|from)\s+(?:the\s+)?(?:apple\s+music|music(?:\s+app)?|itunes))?", t, re.I)
+    if not m:
+        return None
+    q = m.group(1).strip(" \"'")
+    if re.fullmatch(r"(?:it|that|this|music|a song|songs|something|anything|the (?:next|previous|last|first|second|third)\b.*|"
+                    r"(?:the )?(?:first|second|third|top)\b.*|.*\b(?:video|youtube|spotify)\b.*)", q, re.I) or len(q) > 80:
+        return None
+    return Step(say=f"Playing {q} in Apple Music", tool="play_song", args={"query": q}, use_output=True)
+
+
+def _now_playing_clause(t: str) -> Step | None:
+    if re.fullmatch(r"(?:what(?:'s| is) (?:this|playing|this song|the song|the track)(?: called)?(?: right now| now)?|"
+                    r"what song is (?:this|playing)|which song is (?:this|playing)|who(?:'s| is) singing(?: this)?|name (?:this|the) song)", t, re.I):
+        return Step(say="", tool="now_playing", args={})
+    return None
+
+
+def _alarm_clause(t: str) -> Step | None:
+    when = r"((?:tomorrow|today|tonight|in|at|on|this|next)?\s*[\w: .]+?)"
+    m = (re.fullmatch(rf"(?:set|create|make|put)\s+(?:an?\s+|my\s+|the\s+)?alarm\s+(?:for\s+|at\s+|to\s+|in\s+)?{when}(?:\s+(?:for|called|labell?ed|named)\s+(.+))?", t, re.I)
+         or re.fullmatch(rf"wake\s+me(?:\s+up)?\s+((?:at|in|tomorrow|tonight)\b.*)", t, re.I)
+         or re.fullmatch(rf"alarm\s+(?:for|at|in)\s+{when}", t, re.I))
+    if m:
+        when_text = m.group(1).strip()
+        if re.match(r"in\b", t.split("alarm")[-1].strip(), re.I) and not when_text.lower().startswith("in"):
+            when_text = "in " + when_text
+        from onyx.tools.alarms import resolve_time
+
+        try:
+            resolve_time(when_text)
+        except Exception:
+            return None
+        args = {"time": when_text}
+        if m.lastindex and m.lastindex >= 2 and m.group(2):
+            args["label"] = m.group(2).strip().capitalize()
+        return Step(say="", tool="set_alarm", args=args)
+    if re.fullmatch(r"(?:cancel|delete|remove|clear|turn off|disable)\s+(?:all\s+)?(?:of\s+)?(?:my\s+|the\s+)?alarms?", t, re.I):
+        return Step(say="", tool="cancel_alarms", args={})
+    if re.fullmatch(r"(?:what|which)\s+alarms?\s+(?:do i have|are set|have i set)|(?:list|show)\s+(?:me\s+)?(?:my\s+)?alarms|any alarms(?: set)?", t, re.I):
+        return Step(say="", tool="list_alarms", args={})
+    if re.fullmatch(r"(?:stop|turn off|silence|dismiss)\s+(?:the\s+)?(?:alarm|ringing)|i'?m up|stop ringing", t, re.I):
+        return Step(say="Alarm stopped", action=lambda a: _alarm_stop(), label="alarm")
+    m = re.fullmatch(r"snooze(?:\s+(?:it|the alarm))?(?:\s+for\s+(\d{1,2})\s*(?:minutes?|mins?))?", t, re.I)
+    if m:
+        minutes = int(m.group(1) or 9)
+        return Step(say=f"Snoozed for {minutes} minutes", action=lambda a, n=minutes: _alarm_snooze(n), label="alarm")
+    return None
+
+
+def _alarm_stop() -> str:
+    from onyx.tools.alarms import ALARMS
+
+    return "Alarm stopped." if ALARMS.stop() else "No alarm is ringing."
+
+
+def _alarm_snooze(minutes: int) -> str:
+    from onyx.tools.alarms import ALARMS
+
+    at = ALARMS.snooze(minutes)
+    return f"Snoozed until {at:%-I:%M %p}."
+
+
+CLAUSES = [_time_clause, _levels_clause, _mode_clause, _alarm_clause, _timer_clause, _music_clause, _now_playing_clause,
+           _first_result_clause, _search_clause, _song_clause, _reminder_clause, _quit_clause, _open_clause]
 
 
 def _clause(t: str, voice: bool) -> Step | None:
@@ -437,6 +591,8 @@ def _merge(steps: list[Step]) -> list[Step]:
     out: list[Step] = []
     for s in steps:
         prev = out[-1] if out else None
+        if prev is not None and prev.tool == "open_app" and prev.args.get("name") == "Music" and s.tool == "play_song":
+            out.pop()  # playing a song opens Music anyway
         if prev is not None and "missing" in prev.args and (s.tool in ("open_url", "search_web") or "query" in s.args):
             # "Open Chrome and search X" without Chrome: do the search in the default browser and say so.
             missing = prev.args["missing"]
@@ -454,12 +610,22 @@ def _merge(steps: list[Step]) -> list[Step]:
     return out
 
 
-def parse(text: str, voice: bool = False) -> Plan | None:
-    """A plan for the whole request, or None if any part of it needs the model."""
+def parse(text: str, voice: bool = False, context: dict | None = None) -> Plan | None:
+    """A plan for the whole request, or None if any part of it needs the model.
+
+    `context` carries what the conversation last adjusted ({"setting": "volume", "steps": 2}),
+    so "max it out", "a bit more" or "turn it down" know what "it" is."""
     t = normalize(text)
     if not t or len(t) > 240:
         return None
-    steps = _sequence(t, voice)
+    ctx = dict(context or {})
+    token = _context.set(ctx)
+    try:
+        steps = _sequence(t, voice)
+    finally:
+        _context.reset(token)
     if not steps:
         return None
-    return Plan(_merge(steps))
+    plan = Plan(_merge(steps))
+    plan.context = ctx.get("pending") or {}
+    return plan

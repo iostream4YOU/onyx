@@ -16,10 +16,13 @@ OK), and can see and click inside any app through the macOS Accessibility tree. 
 speech recognition and a natural neural voice all run locally. Nothing you say leaves the machine.
 
 **It feels instant.** Everyday commands ("open Brave and search the Avengers trailer on YouTube", "volume 30",
-"next song", "set a timer for 10 minutes", "play lo-fi on YouTube", "remind me tomorrow at 9 to pay rent") never
+"increase the brightness by 2 units", "max it out", "a bit more", "mute", "play Blinding Lights on Apple Music",
+"set an alarm for 7 am", "next song", "set a timer for 10 minutes", "remind me tomorrow at 9 to pay rent") never
 wait for the language model: a small grammar parses the whole request into tool calls in **under a millisecond**,
-they run through the same safety pipeline, and the answer is on screen **~50 ms** after you finish. Anything it
-doesn't fully understand goes to the model as before. Your words appear in the notch *while you speak* (live
+they run through the same safety pipeline, and the answer is on screen **~50 ms** after you finish. It remembers what you just adjusted, so after
+"brightness up by 2", "max it out" or "a bit more" means the brightness (one "unit" is one key press, 1/16 of the
+range). Songs are found in the Apple Music catalog and played in the Music app. Alarms ring in the notch with Snooze
+and Stop, and survive a restart. Anything it doesn't fully understand goes to the model as before. Your words appear in the notch *while you speak* (live
 captions from NVIDIA Parakeet, ~55–150 ms per update on the CPU).
 
 **Hold a key, talk.** Hold **right ⌘** anywhere, say what you want, let go: it's sent the moment you release,
@@ -102,12 +105,12 @@ It's built to be trusted, not just to demo well:
 | Neural voice (Kokoro-82M, CPU) | ~4x faster than real time; speech starts ~0.6 s after the first sentence |
 | Instant commands (no model) | parse < 1 ms; request to answer **~50 ms** (e.g. "what time is it" 47 ms, a YouTube search in Brave 41 ms in-engine) |
 | Speech to text | **Parakeet TDT 0.6B v3** (int8, CPU): 53 ms for 1.5 s of speech, 152 ms for 7 s. Whisper small.en on the GPU: 637–764 ms for the same clips |
-| Engine memory while idle | **3.4 GB → 37 MB**: the model loads on demand (7.5 s cold on a loaded 8 GB Mac, started while you're still talking) and unloads after 5 idle minutes |
+| Engine memory while idle | **3.4 GB → 37 MB**: the model loads on demand (**3.7 s** cold on a loaded 8 GB Mac, from the local copy without asking the Hub; started while you're still talking) and unloads after 5 idle minutes |
 | App start to ready | ~7 s → **1.2 s** (nothing heavy loads at launch) |
 | Prompt cache (6.2k tokens) | **945 MB → 504 MB** with an 8-bit KV cache (first token 86 → 95 ms warm, decode 24 → ~21 tok/s; greedy OnyxBench 56/57 unchanged, Hard 17 → 16 of 20) |
 | Model after idle on 8 GB | macOS compresses the idle model (2.9 of 3.9 GB measured): first token **17–25 s** cold → **1.6 s** with warm-up on intent |
 | Self-learning training | prefix-cached LoRA, peak **4.4 GB** with the full 6,197-token tool context |
-| Unit tests | 157 (incl. real-speech barge-in, hold-to-talk with live captions, dictation cleanup, scanned-PDF OCR, teach-mode replay, the eval gate) |
+| Unit tests | 188 (incl. real-speech barge-in, hold-to-talk with live captions, dictation cleanup, scanned-PDF OCR, teach-mode replay, the eval gate) |
 
 Latency varies between runs with memory pressure. On 8 GB, swap use from other apps moved the median first
 token between about 220 and 370 ms.
@@ -227,6 +230,8 @@ Things to try:
 | The mic meter redrew the entire UI 30 times a second | Fast-changing values (voice level, frequency bands, where the eyes look) live in their own small observable objects, so only the waveform and the eyes redraw, never the panel or the conversation. The face is one Metal layer (`drawingGroup`), and every animation timeline pauses when hidden. |
 | 8 GB is shared with everything else you run | **A memory diet.** The prompt cache is quantized to 8 bits (945 → 504 MB; greedy OnyxBench unchanged at 56/57, OnyxBench-Hard 16/20 vs 17/20; `ONYX_KV_BITS=16` restores it); speech recognition unloads after 2 idle minutes (it reloads in 0.9 s while audio is buffered) and the voice after 10; the engine logs MLX memory after every model request. The voice stays at full precision: the 8-bit Kokoro export measurably changed the sound and the fp16 one ran 3x slower on the CPU. |
 | Notch apps stutter when the window resizes mid-animation | **The window never changes size.** It's as big as the largest state and fully transparent; only the SwiftUI shape springs (a livelier spring growing, a damped one shrinking). The panel ignores the mouse except while the pointer is over the island, tracked with global and local mouse monitors, so clicks pass straight through everywhere else. Animation timelines pause when their view is hidden. |
+| AppleScript can't play a song that isn't in your library | **Catalog playback through the UI.** The song is found with Apple's public search, its Apple Music link opens in the Music app (which selects that track's row), and ONYX presses that row's own Play button through the Accessibility tree, then confirms Music is really playing it. Songs already in your library are played directly. |
+| macOS's Clock app only takes alarms from a Shortcut you build yourself | **ONYX's own alarms**: saved to disk and re-armed on launch, ringing with a sound and a card in the notch (Snooze, Stop), or stopped by voice. "7 am" at 3 pm means tomorrow; "in 20 minutes" is exact to the second. |
 | Music info usually means polling AppleScript | Apple Music and Spotify post a **distributed notification** on every play, pause and track change, so the notch updates instantly with no polling; AppleScript is used once per track for the cover art. The card's tint is the cover's most colourful sample (an average turns grey). |
 | Voice feels slow if speech waits for the whole reply | Tokens stream through a filter that hides tool-call markup, then a sentence splitter, so the **first sentence is spoken while the rest is still generating**. Enter cuts speech off instantly (barge-in). |
 | A Siri-style UI without a full-screen window, a Dock icon, or blocking clicks | **Native SwiftUI notch app.** A borderless, non-activating panel above the menu bar, sized from the notch's real geometry (`safeAreaInsets`, `auxiliaryTopLeft/RightArea`). Closed, the window is notch-sized and ignores the mouse; a global click monitor opens it. Opening resizes the window *after* the state change (on the next run-loop turn; resizing inside `@Published`'s willSet made SwiftUI lay out the stale state, a real bug I hit). The Python engine runs as a child process speaking JSON lines, so the UI never blocks on the model, and macOS attributes permissions to ONYX itself. |
@@ -295,7 +300,7 @@ macOS asks the first time each is needed. `onyx doctor` shows the status of each
 - **Accessibility**: the hold-to-talk keys and dictation (ONYX.app), `read_screen`, `click_element`, `type_text`, `press_keys`
 - **Calendars / Reminders**: EventKit tools
 - **Automation**: per app (System Events for dark mode, Messages, Music/Spotify for controls and cover art, browsers)
-- **Screen Recording**: the live screen view and screenshots (macOS shows its recording indicator while Onyx watches; turn it off with `--no-screen`, `ONYX_SCREEN=0` or "stop looking at my screen")
+- **Screen Recording**: "what's on my screen?", the live screen view and screenshots (macOS shows its recording indicator while Onyx watches; turn it off with `--no-screen`, `ONYX_SCREEN=0` or "stop looking at my screen")
 
 Grant them to the app you run Onyx from (Terminal, iTerm, VS Code).
 

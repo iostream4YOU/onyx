@@ -6,8 +6,10 @@ from onyx.tools.registry import REGISTRY, Risk, Tool, ToolOutput, ToolRegistry, 
 def load_all() -> ToolRegistry:
     # Imported for their side effect of registering tools.
     from onyx.tools import (  # noqa: F401
+        alarms,
         apps,
         attachments,
+        display,
         files,
         media,
         memory_tools,

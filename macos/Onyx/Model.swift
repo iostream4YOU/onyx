@@ -36,7 +36,7 @@ struct Turn: Identifiable {
 
 /// What the notch is showing. Each has its own size; the shape springs between them.
 enum Island: Equatable {
-    case idle, peek, timer, music, musicCard, listening, dictating, working, thinking, result, confirm, expanded
+    case idle, peek, timer, music, musicCard, listening, dictating, working, thinking, result, confirm, alarm, expanded
 }
 
 struct LiveTimer: Identifiable, Equatable {
@@ -100,6 +100,7 @@ final class OnyxModel: ObservableObject {
     @Published var successTick = 0      // bumps -> the ring traces the island once
     @Published var errorTick = 0        // bumps -> the island shakes
     @Published var timers: [LiveTimer] = []
+    @Published var ringing: (label: String, at: String)?  { didSet { refresh() } }  // an alarm going off
     @Published var pttMode: String?     // "command" | "dictate" while a talk key is held
     @Published var track: Track?        // what Apple Music / Spotify is playing
     @Published var artwork: NSImage?
@@ -163,6 +164,7 @@ final class OnyxModel: ObservableObject {
             let w = min(470, max(nw + 170, textW + 2 * Self.ear + 50))
             return CGSize(width: w, height: nh + 16 + CGFloat(resultLines(width: w)) * 18 + 10)
         case .confirm: return CGSize(width: max(nw + 260, 480), height: nh + 104)
+        case .alarm: return CGSize(width: max(nw + 240, 460), height: nh + 96)
         case .expanded: return Self.expandedSize
         }
     }
@@ -189,6 +191,7 @@ final class OnyxModel: ObservableObject {
     func refresh() {
         let next: Island = {
             if expanded { return .expanded }
+            if ringing != nil { return .alarm }
             if confirm != nil { return .confirm }
             if pttMode == "dictate" { return .dictating }
             if pttMode == "command" { return .listening }
@@ -440,6 +443,12 @@ final class OnyxModel: ObservableObject {
         backend?.send(["type": "reset"])
     }
 
+    func alarm(snooze: Bool) {
+        backend?.send(["type": snooze ? "alarm_snooze" : "alarm_stop"])
+        ringing = nil
+        gaze.react(snooze ? .sleepy : .happy, for: 1.2)
+    }
+
     func reply(_ approve: Bool) {
         guard let c = confirm else { return }
         backend?.send(["type": "confirm_reply", "id": c.id, "approve": approve])
@@ -528,6 +537,12 @@ final class OnyxModel: ObservableObject {
         case "partial":
             resultUntil = .distantPast
             setCaption(str("text"))
+        case "alarm":
+            ringing = (label: str("label"), at: str("at"))
+            gaze.react(.surprised, for: 60)
+        case "alarm_done":
+            ringing = nil
+            gaze.react(.neutral, for: 0.1)
         case "plan":
             status = (e["steps"] as? [String])?.first(where: { !$0.isEmpty }).map { $0 + "…" } ?? status
         case "dictation":

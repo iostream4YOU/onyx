@@ -38,7 +38,15 @@ class MLXModel:
         self.name = repo + (f"+{adapter_path}" if adapter_path else "")
         self.adapter_path = adapter_path
         self.max_tokens = max_tokens
-        self.model, self.tokenizer = load(repo, adapter_path=adapter_path)
+        # Load straight from the local copy when the model is already downloaded: asking the Hub for
+        # updates on every (on-demand) load costs network time and fails offline.
+        try:
+            from huggingface_hub import snapshot_download
+
+            source = snapshot_download(repo, local_files_only=True)
+        except Exception:
+            source = repo
+        self.model, self.tokenizer = load(source, adapter_path=adapter_path)
         self._make_cache = lambda: make_prompt_cache(self.model)
         self.cache = self._make_cache()
         self.cached_tokens: list[int] = []

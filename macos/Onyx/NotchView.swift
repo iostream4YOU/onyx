@@ -84,7 +84,7 @@ struct NotchView: View {
                         .transition(.asymmetric(insertion: .opacity.animation(.easeOut(duration: 0.22).delay(0.08)),
                                                 removal: .opacity.animation(.easeIn(duration: 0.12))))
                         .onTapGesture {
-                            if island != .music && island != .musicCard { model.expand(focus: true, why: "island tap") }
+                            if ![.music, .musicCard, .alarm, .confirm].contains(island) { model.expand(focus: true, why: "island tap") }
                         }
                 }
             }

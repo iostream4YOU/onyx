@@ -56,6 +56,9 @@ struct CompactIsland: View {
                 .transition(.scale.combined(with: .opacity))
         case .confirm:
             Image(systemName: "hand.raised.fill").font(.system(size: 13, weight: .semibold)).foregroundStyle(.yellow)
+        case .alarm:
+            Image(systemName: "alarm.fill").font(.system(size: 14, weight: .bold)).foregroundStyle(.orange)
+                .symbolEffect(.pulse, options: .repeating)
         default:
             Eyes(gaze: model.gaze, meter: model.meter, state: orbState, height: 11)
         }
@@ -129,6 +132,10 @@ struct CompactIsland: View {
             }
         case .musicCard:
             MusicCard(model: model).padding(.top, 2).transition(.blurReplace)
+        case .alarm:
+            if let r = model.ringing {
+                AlarmCard(label: r.label, at: r.at, model: model).padding(.top, 4).transition(.blurReplace)
+            }
         default:
             EmptyView()
         }
@@ -308,5 +315,25 @@ struct TraceRing: View {
                 withAnimation(.easeInOut(duration: 0.85)) { progress.wrappedValue = 1.4 }
                 withAnimation(.easeOut(duration: 0.45).delay(0.75)) { opacity.wrappedValue = 0 }
             }
+    }
+}
+
+/// An alarm going off: big time, Snooze and Stop.
+struct AlarmCard: View {
+    var label: String
+    var at: String
+    @ObservedObject var model: OnyxModel
+    var body: some View {
+        HStack(alignment: .center, spacing: 12) {
+            VStack(alignment: .leading, spacing: 1) {
+                Text(at).font(.system(size: 26, weight: .bold, design: .rounded)).monospacedDigit()
+                Text(label == "Alarm" ? "Alarm" : label).font(.system(size: 12, weight: .medium)).foregroundStyle(.white.opacity(0.6))
+            }
+            Spacer()
+            Button("Snooze") { model.alarm(snooze: true) }
+                .buttonStyle(PillButton(fill: .white.opacity(0.14), text: .white))
+            Button("Stop") { model.alarm(snooze: false) }
+                .buttonStyle(PillButton(fill: .orange, text: .black))
+        }
     }
 }

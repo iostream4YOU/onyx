@@ -50,6 +50,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 model.ask(q)  // the island shows progress and the answer; click it for the full panel
             }
         case "quit": NSApp.terminate(nil)
+        case "dev":  // development only: pass a command to the engine
+            guard ProcessInfo.processInfo.environment["ONYX_DEV"] == "1" else { return }
+            var cmd: [String: Any] = [:]
+            for item in url.queryItems ?? [] { cmd[item.name == "cmd" ? "type" : item.name] = item.value ?? "" }
+            backend.send(cmd)
         case "preview":  // development only: replay a scripted UI sequence (nothing runs)
             guard ProcessInfo.processInfo.environment["ONYX_DEV"] == "1" else { return }
             model.preview(url.queryItems?.first(where: { $0.name == "kind" })?.value ?? "voice")

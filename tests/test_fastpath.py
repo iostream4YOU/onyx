@@ -16,7 +16,7 @@ INSTALLED = {"calculator": "Calculator", "notes": "Notes", "safari": "Safari", "
 def fake_apps(monkeypatch):
     def resolve(name):
         n = name.lower().strip()
-        n = {"brave": "brave browser", "chrome": "google chrome"}.get(n, n)
+        n = {"brave": "brave browser", "chrome": "google chrome", "apple music": "music"}.get(n, n)
         if n in INSTALLED:
             return INSTALLED[n], f"/Applications/{INSTALLED[n]}.app"
         raise MacError(f"I couldn't find an app called '{name}'.")
@@ -164,3 +164,67 @@ def test_first_video_from_a_web_search_uses_that_query_on_youtube(monkeypatch):
     monkeypatch.setattr("onyx.tools.web.navigate_tab", lambda app, url: nav.append((app, url)))
     Agent(ScriptedLLM(["unused"]), load_all()).run_plan("play the first video", fastpath.parse("play the first video"))
     assert asked == ["avengers doomsday trailer"] and nav == [("Brave Browser", "https://www.youtube.com/watch?v=v0")]
+
+
+@pytest.mark.parametrize("text,tool,level", [
+    ("set brightness to 70%", "set_brightness", 70), ("max out the brightness", "set_brightness", 100),
+    ("full brightness", "set_brightness", 100), ("increase the volume to max", "set_volume", 100),
+    ("turn the volume all the way down", "set_volume", 0), ("set the volume to half", "set_volume", 50),
+])
+def test_absolute_volume_and_brightness(text, tool, level):
+    p = fastpath.parse(text)
+    s = p.steps[0]
+    assert s.tool == tool and s.prepare({}) == {"level": level}
+
+
+@pytest.mark.parametrize("text,setting,steps", [
+    ("increase the brightness by 2 units", "brightness", 2), ("brightness up by 2", "brightness", 2),
+    ("decrease brightness by 3 steps", "brightness", -3), ("dim the screen", "brightness", -2),
+    ("a bit darker", "brightness", -1), ("increase the volume by 2 units", "volume", 2),
+    ("turn the volume up by 3", "volume", 3), ("louder", "volume", 2), ("a bit quieter", "volume", -1),
+])
+def test_relative_steps_are_keyboard_units(text, setting, steps, monkeypatch):
+    # one unit = one brightness/volume key press = 1/16 of the range
+    monkeypatch.setattr("onyx.tools.display.brightness", lambda: 50)
+    monkeypatch.setattr("onyx.tools.system._volume", lambda: 50)
+    p = fastpath.parse(text)
+    assert p.context["setting"] == setting
+    assert p.steps[0].prepare({}) == {"level": round(50 + steps * 100 / 16)}
+
+
+def test_follow_ups_use_what_was_adjusted_last(monkeypatch):
+    monkeypatch.setattr("onyx.tools.display.brightness", lambda: 50)
+    ctx = {"setting": "brightness", "steps": 2}
+    assert fastpath.parse("increase it to max", context=ctx).steps[0].tool == "set_brightness"
+    assert fastpath.parse("max it out", context=ctx).steps[0].prepare({}) == {"level": 100}
+    assert fastpath.parse("a bit more", context=ctx).steps[0].prepare({}) == {"level": round(50 + 100 / 16)}
+    assert fastpath.parse("turn it down", context=ctx).steps[0].prepare({}) == {"level": round(50 - 200 / 16)}
+    assert fastpath.parse("max it out").steps[0].tool == "set_volume"  # no context: "it" is the volume
+
+
+@pytest.mark.parametrize("text,args", [
+    ("play Blinding Lights on Apple Music", {"query": "Blinding Lights"}),
+    ("play kesariya by arijit singh", {"query": "kesariya by arijit singh"}),
+    ("open apple music and play shape of you", {"query": "shape of you"}),
+])
+def test_play_a_song(text, args, monkeypatch):
+    INSTALLED["music"] = "Music"
+    assert steps(text) == [("play_song", args)]
+
+
+@pytest.mark.parametrize("text,tool,args", [
+    ("set an alarm for 7am", "set_alarm", {"time": "7am"}),
+    ("set alarm at 6:30 pm for gym", "set_alarm", {"time": "6:30 pm", "label": "Gym"}),
+    ("wake me up at 6", "set_alarm", {"time": "at 6"}),
+    ("set an alarm in 20 minutes", "set_alarm", {"time": "in 20 minutes"}),
+    ("cancel my alarms", "cancel_alarms", {}),
+    ("what alarms do i have", "list_alarms", {}),
+    ("what's playing", "now_playing", {}),
+])
+def test_alarms_and_now_playing(text, tool, args):
+    assert steps(text) == [(tool, args)]
+
+
+def test_play_it_and_first_video_are_not_songs():
+    assert fastpath.parse("play it") is None
+    assert fastpath.parse("play the first video").steps[0].label == "youtube"
