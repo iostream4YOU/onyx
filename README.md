@@ -1,14 +1,94 @@
 <p align="center"><img src="docs/icon.png" width="96" alt="ONYX icon"></p>
 
-# ONYX
+<h1 align="center">ONYX</h1>
 
-[![CI](https://github.com/iostream4YOU/onyx/actions/workflows/ci.yml/badge.svg)](https://github.com/iostream4YOU/onyx/actions/workflows/ci.yml)
-![macOS 14+](https://img.shields.io/badge/macOS-14%2B-black) ![Apple Silicon](https://img.shields.io/badge/Apple%20Silicon-M1%2B-black) ![License: MIT](https://img.shields.io/badge/license-MIT-black)
+<p align="center"><b>A private AI assistant that lives in your MacBook's notch.</b><br>
+Offline. Native. Yours.</p>
 
-**Offline. Native. Yours.**
+<p align="center">
+<a href="https://github.com/iostream4YOU/onyx/releases/latest"><img src="https://img.shields.io/github/v/release/iostream4YOU/onyx?color=black&label=release" alt="Latest release"></a>
+<a href="https://github.com/iostream4YOU/onyx/actions/workflows/ci.yml"><img src="https://github.com/iostream4YOU/onyx/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+<img src="https://img.shields.io/badge/macOS-14%2B-black" alt="macOS 14+">
+<img src="https://img.shields.io/badge/Apple%20silicon-M1%2B-black" alt="Apple silicon">
+<img src="https://img.shields.io/badge/runs-100%25%20on--device-black" alt="On-device">
+<img src="https://img.shields.io/badge/license-MIT-black" alt="MIT">
+</p>
 
-*Onyx is black stone polished to a glass finish, and this assistant lives in the MacBook notch: the sliver
-of black glass at the top of the screen. Say "Onyx" and it wakes up.*
+<p align="center"><img src="docs/demo.gif" width="760" alt="ONYX in the notch: live captions while you talk, an instant result, and heart eyes"></p>
+
+ONYX turns the black notch at the top of a MacBook screen into an assistant you can talk to. Hold a key and speak,
+or click the notch and type: it opens apps, searches the web, plays songs, sets alarms and timers, changes volume
+and brightness, reads your screen and your PDFs, types for you, and asks before doing anything risky. A language
+model, speech recognition, a natural voice and Apple's Vision framework all run **on your Mac**. Nothing you say
+leaves it, and there's no account, subscription or server.
+
+**[Install](#install) · [What you can say](#what-you-can-say) · [Features](#features-in-depth) · [How it works](#how-it-works) · [Roadmap](#roadmap)**
+
+## Highlights
+
+- **Instant.** Everyday commands never wait for the AI model: they're understood in under a millisecond and done
+  in about 50 ms. The model handles everything else.
+- **Hold a key and talk.** Hold right ⌘, speak, let go. Your words appear in the notch *as you say them*. Hold
+  right ⌥ to dictate clean text into any app ("um"s removed, "actually, make that 6" applied).
+- **It has a face.** Two little eyes under the camera follow your cursor, blink, smile when a task is done, look
+  up while thinking, and turn into hearts if you tap them a few times.
+- **It understands context.** "Brightness up by 2", then "a bit more", then "max it out": it knows what "it" is.
+- **It sees and reads.** "What's on my screen?", "what does this error mean?", or drop in a PDF or scan and ask
+  about it, all read on-device.
+- **Light on an 8 GB Mac.** It idles at about 38 MB. The model loads in about 4 s only when a question needs it
+  (it starts loading while you're still talking) and unloads when idle.
+- **Safe and undoable.** Risky actions ask first, text from files and web pages can't take control, and changes
+  can be undone, even after a restart.
+- **It can learn.** Teach it a task by doing it once, or let it fine-tune itself on your Mac, adopting the result
+  only if it scores better on tasks it never trained on.
+
+<p align="center"><img src="docs/states.png" width="900" alt="ONYX's notch states: resting eyes, live captions, an instant result, thinking, an approval, an alarm, heart eyes and a timer"></p>
+
+## Install
+
+**You need:** a Mac with Apple silicon (M1 or newer), macOS 14 Sonoma or newer, 8 GB of memory (16 GB is
+roomier), about 5 GB of free disk, Xcode Command Line Tools (`xcode-select --install`) and Python 3.11+.
+
+```bash
+git clone https://github.com/iostream4YOU/onyx.git
+cd onyx
+./install.sh
+open build/Onyx.app
+```
+
+`install.sh` checks your Mac, installs the engine in a local `.venv`, downloads the on-device models once (about
+3.3 GB: Qwen3-4B, Parakeet, Kokoro) and builds the notch app. Options: `--applications` copies the app to
+/Applications, `--no-models` downloads models on first use instead, and `--sign` creates a local signing
+certificate so macOS remembers ONYX's permissions across rebuilds. Keep the cloned folder where it is: the app
+runs its engine from there.
+
+**First launch.** Two little eyes appear under the notch, and a matching icon (a pill with eyes) appears in the
+menu bar. macOS asks for each permission the first time it's needed, all for the ONYX app: the **Microphone** to
+talk, **Accessibility** and **Input Monitoring** for the hold-to-talk keys and dictation, **Screen Recording** for
+"what's on my screen?", and Calendars, Reminders or Automation when you first use those.
+
+**Start and quit.** Open `Onyx.app`, or turn on **Open at Login** in the menu bar icon. Quit from that menu (it also
+has Open ONYX, Talk, Speak Replies, Listen for "Onyx", See My Screen Live and Undo), or run `open onyx://quit`.
+
+## What you can say
+
+Hold **right ⌘** and talk, or click the notch (or tap right ⌘) and type. Hold **right ⌥** to dictate into the app
+you're in. Turn on **Listen for "Onyx"** in the menu to use the wake word instead.
+
+| Instant (no model, ~50 ms) | With the on-device model |
+|---|---|
+| open Calculator · quit Spotify · open YouTube in Brave | what's on my screen? · what does this error mean? |
+| search the Avengers trailer on YouTube · play the first video | summarize this PDF · what's the total on this invoice? |
+| play Blinding Lights on Apple Music · what's playing? · next song | what's on my calendar tomorrow? |
+| volume 30 · increase the brightness by 2 units · a bit more · max it out · mute | what's the weather in Pune? |
+| set an alarm for 7 am · snooze · set a timer for 10 minutes | remember that my sister's name is Priya |
+| remind me tomorrow at 9 to pay rent · turn on dark mode | open Notes and type buy milk and call mom |
+| open my downloads folder · open a new Google Doc · what time is it? | move the newest PDF in Downloads to Documents · undo that |
+
+Ask for a browser you don't have ("open Chrome and search…") and ONYX uses your preferred one instead (the
+`browser` setting, or your default browser) and says so.
+
+## Features in depth
 
 **A private voice agent that runs entirely on your Mac.** You talk, it acts: opens apps, manages files,
 reads and writes your calendar and reminders, controls music, reads web pages, texts people (with your
@@ -74,8 +154,6 @@ when something's done (a shake when it isn't), approvals with Allow/Deny right i
 the wings for timers, and the album art of what Apple Music or Spotify is playing, which opens into a card tinted
 with the cover's colours when you hover. Click it for the full panel: chat, tools, files, settings.
 
-<p align="center"><img src="docs/notch-ready.png" width="60%" alt="ONYX open in the notch"></p>
-
 It's built to be trusted, not just to demo well:
 
 - **Safety by design.** Every action has a risk level. Irreversible actions always ask first. Text from
@@ -112,7 +190,7 @@ It's built to be trusted, not just to demo well:
 | Prompt cache (6.2k tokens) | **945 MB → 504 MB** with an 8-bit KV cache (first token 86 → 95 ms warm, decode 24 → ~21 tok/s; greedy OnyxBench 56/57 unchanged, Hard 17 → 16 of 20) |
 | Model after idle on 8 GB | macOS compresses the idle model (2.9 of 3.9 GB measured): first token **17–25 s** cold → **1.6 s** with warm-up on intent |
 | Self-learning training | prefix-cached LoRA, peak **4.4 GB** with the full 6,197-token tool context |
-| Unit tests | 190 (incl. real-speech barge-in, hold-to-talk with live captions, dictation cleanup, scanned-PDF OCR, teach-mode replay, the eval gate) |
+| Unit tests | 191 (incl. real-speech barge-in, hold-to-talk with live captions, dictation cleanup, scanned-PDF OCR, teach-mode replay, the eval gate) |
 
 Latency varies between runs with memory pressure. On 8 GB, swap use from other apps moved the median first
 token between about 220 and 370 ms.
@@ -151,7 +229,9 @@ No failures on the latest 57-task run. Earlier runs missed "what did Priya just 
 
 ---
 
-## Quick start
+## Developer setup and the command line
+
+`install.sh` does all of this; by hand it's:
 
 ```bash
 python3 -m venv .venv && .venv/bin/pip install -e ".[dev]"
@@ -179,7 +259,7 @@ Permissions (microphone, Screen Recording, Accessibility, Calendars) belong to t
 `macos/make_signing_cert.sh` once: it creates a local self-signed code-signing certificate, and builds signed with it
 keep their permissions across rebuilds (an ad-hoc signature changes every build, so macOS would ask again each time).
 
-The first run downloads `mlx-community/Qwen3-4B-Instruct-2507-4bit` (2.3 GB) and Whisper `small.en`.
+The first run downloads `mlx-community/Qwen3-4B-Instruct-2507-4bit` (2.3 GB), Parakeet TDT 0.6B v3 (0.6 GB) and Kokoro-82M (0.3 GB), unless `install.sh` already did.
 
 Attach files: **+** in the notch, drag onto the notch, ⌘V an image, or `onyx ask --attach scan.pdf "what's the total?"`.
 Teach: "Onyx, watch me" (or the record button), do the task, "Onyx, done"; then "Onyx, run post standup".
@@ -328,14 +408,34 @@ Environment variables: `ONYX_MODEL`, `ONYX_ASR_MODEL`, `ONYX_VOICE`, `ONYX_HOME_
 
 ## Roadmap
 
-- Launch at login; a settings sheet for the hotkeys
-- Fuse the self-learned adapter into the weights
-- More notch widgets: a clipboard shelf, quick controls, pinned apps
-- Run the benchmark against real apps inside macOS VMs (Tart) instead of mocks, plus a held-out task set
-- Fuse the self-learned adapter into the weights (no latency cost), and run self-learning automatically overnight while charging
-- Optional small vision-language model for describing images and video on screen (text-only today), memory permitting
+ONYX 1.0 is the foundation: a fast, private agent with a face. Ideas for what comes next, roughly in order:
+
+**Smarter**
+- A bigger brain on bigger Macs: pick the model by memory (Qwen3-8B on 16 GB, a 1.7B on 8 GB for speed)
+- Fuse the self-learned adapter into the weights (no per-request cost), and let ONYX practise overnight while charging
+- A small vision-language model, so "what's in this photo?" or a chart on screen is understood visually, not only as text
+- Multi-step plans that survive interruptions ("book the usual table, then text Priya the time")
+- Hindi and other languages: Parakeet already covers 25 European languages, and Whisper covers Hindi
+
+**More useful**
+- A clipboard shelf and a file shelf in the notch, quick controls (Wi-Fi, Bluetooth, Focus), pinned apps
+- Native Clock-app alarms and Calendar invites, Mail and Messages summaries (always with approval to send)
+- Spotify and YouTube Music playback, and playing playlists and albums by name
+- Shortcuts integration both ways: ONYX can run your Shortcuts, and Shortcuts can ask ONYX
+- A settings window: hotkeys, voice, eye colour, privacy controls
+
+**Easier to get**
+- A signed and notarized download with the engine bundled, so no terminal is needed
+- Automatic updates, and a first-run tour that explains each permission as it's requested
+
+**Verified**
+- Run OnyxBench against real apps in macOS virtual machines instead of mocks, with a held-out task set
 
 ## License
 
 MIT. The models keep their own licenses: Qwen3 (Apache-2.0), Kokoro-82M (Apache-2.0), Whisper (MIT).
 Speech recognition uses NVIDIA Parakeet TDT 0.6B v3, licensed under CC-BY-4.0 (int8 ONNX export by istupakov).
+
+## Author
+
+Built by [@iostream4YOU](https://github.com/iostream4YOU). Issues, ideas and pull requests are welcome.

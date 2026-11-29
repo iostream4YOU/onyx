@@ -318,6 +318,8 @@ final class OnyxModel: ObservableObject {
         case "clear":
             confirm = nil
             steps = []
+        case "alarm":
+            steps = [(0, ["type": "alarm", "id": "preview", "label": "Gym", "at": "7:00 AM"])]
         case "smile": gaze.tapped(); steps = []
         case "love": gaze.tapped(); gaze.tapped(); gaze.tapped(); steps = []
         case "sad": gaze.react(.sad, for: 2); steps = []
