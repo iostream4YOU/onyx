@@ -165,7 +165,17 @@ class Score:
         return (self.passed + self.hard_passed) / max(1, self.total + self.hard_total)
 
 
-def evaluate(llm, log=print) -> Score:
+def evaluate(llm, log=print, greedy: bool = False) -> Score:
+    """Score on OnyxBench + OnyxBench-Hard. greedy=True (temperature 0) removes sampling noise,
+    so two models can be compared fairly on identical conditions."""
+    if greedy:
+        from mlx_lm.sample_utils import make_sampler
+
+        saved, llm.sampler = llm.sampler, make_sampler(temp=0.0)
+        try:
+            return evaluate(llm, log, greedy=False)
+        finally:
+            llm.sampler = saved
     from onyx.bench.runner import run_task
     from onyx.bench.tasks import TASKS
     from onyx.learn.tasks import HARD
@@ -216,10 +226,10 @@ def _load(adapter: str | None):
     return llm
 
 
-def _free(llm) -> None:
+def _release() -> None:
+    """Return GPU memory. The caller must drop its own reference to the model first (llm = None)."""
     import mlx.core as mx
 
-    del llm
     gc.collect()
     mx.clear_cache()
 
@@ -240,19 +250,32 @@ def run(practice: int = 120, iters: int = 150, adopt: bool = True, log=print) ->
     kept = selfplay(llm, practice_tasks(practice), log)
     log("    measuring the current model on held-out tasks…")
     before = evaluate(llm, log)
-    _free(llm)
+    llm = None
+    _release()
     stats = write_dataset(kept, load_all().schemas(), work / "data")
     report.update(dataset=stats, before=asdict(before))
+    (work / "partial.json").write_text(json.dumps(report, indent=2))  # lets `onyx learn --resume` finish this run
     log(f"2/4 Dataset: {stats['examples']} examples from {stats['trajectories']} practice runs + {stats['real']} real requests")
 
     log("3/4 Fine-tuning a LoRA adapter on this Mac…")
     adapter = work / "adapter"
     report["training"] = train(work / "data", adapter, iters, log)
 
+    (work / "partial.json").write_text(json.dumps(report, indent=2))
+    return finish(work, report, adopt, log)
+
+
+def finish(work: Path, report: dict, adopt: bool = True, log=print) -> dict:
+    """Step 4: evaluate the trained adapter and apply the gate. Also used to resume an interrupted run."""
+    from onyx import settings
+
+    before = Score(**report["before"])
+    adapter = work / "adapter"
     log("4/4 Evaluating the new adapter on tasks it never saw…")
     llm = _load(str(adapter))
     after = evaluate(llm, log)
-    _free(llm)
+    llm = None
+    _release()
     ok, why = better(after, before)
     report.update(after=asdict(after), adopted=bool(ok and adopt), verdict=why)
     if ok and adopt:
@@ -266,3 +289,24 @@ def run(practice: int = 120, iters: int = 150, adopt: bool = True, log=print) ->
 
 
 _ = tempfile
+
+
+def compare(work: Path, log=print) -> dict:
+    """Base model vs this run's adapter, both greedy on the same 77 held-out tasks."""
+    report = json.loads((work / "report.json").read_text()) if (work / "report.json").exists() else {}
+    log("Greedy evaluation of the base model…")
+    llm = _load(None)
+    base = evaluate(llm, log, greedy=True)
+    llm = None
+    _release()
+    log("Greedy evaluation of the adapter…")
+    llm = _load(str(work / "adapter"))
+    tuned = evaluate(llm, log, greedy=True)
+    llm = None
+    _release()
+    ok, why = better(tuned, base)
+    report["greedy"] = {"base": asdict(base), "adapter": asdict(tuned), "better": ok, "verdict": why}
+    (work / "report.json").write_text(json.dumps(report, indent=2))
+    (learn_dir() / "latest.json").write_text(json.dumps(report, indent=2))
+    log(f"Greedy comparison: {'adapter is better' if ok else 'no clear win'}: {why}")
+    return report

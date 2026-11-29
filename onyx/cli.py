@@ -408,11 +408,20 @@ def cmd_doctor(args) -> None:
 def cmd_learn(args) -> None:
     """Self-learning: practise, fine-tune on-device, keep the result only if it scores better."""
     import json as _json
+    from pathlib import Path
 
     from onyx import settings
     from onyx.learn import pipeline
 
     latest = pipeline.learn_dir() / "latest.json"
+    if args.compare:
+        pipeline.compare(Path(args.compare).expanduser(), log=lambda m: print(m, flush=True))
+        return
+    if args.resume:
+        run_dir = Path(args.resume).expanduser()
+        part = _json.loads((run_dir / "partial.json").read_text())
+        pipeline.finish(run_dir, part, adopt=not args.no_adopt, log=lambda m: print(m, flush=True))
+        return
     if args.rollback:
         settings.save("adapter", "")
         console.print("Rolled back to the base model. Restart ONYX (onyx app) to apply.")
@@ -437,7 +446,7 @@ def cmd_learn(args) -> None:
         return
     console.print("[bold]Self-learning[/]: practice, fine-tune on this Mac, keep the result only if it's better. "
                   "Quit the notch app first so there's memory for training.")
-    pipeline.run(practice=args.practice, iters=args.iters, adopt=not args.no_adopt, log=console.print)
+    pipeline.run(practice=args.practice, iters=args.iters, adopt=not args.no_adopt, log=lambda m: print(m, flush=True))
 
 
 SAMPLE = "Hi, I'm Onyx. Your design review starts at 3 PM, and I've set a ten minute timer for the pasta."
@@ -529,6 +538,8 @@ def main(argv: list[str] | None = None) -> None:
     le.add_argument("--no-adopt", action="store_true", help="train and evaluate, but don't switch to the new adapter")
     le.add_argument("--status", action="store_true", help="show the last run's before/after numbers")
     le.add_argument("--rollback", action="store_true", help="go back to the base model")
+    le.add_argument("--resume", metavar="RUN_DIR", help="finish an interrupted run (evaluate its adapter)")
+    le.add_argument("--compare", metavar="RUN_DIR", help="greedy, noise-free comparison of the base model and a run's adapter")
     sub.add_parser("doctor", help="check models and macOS permissions")
     sub.add_parser("undo", help="undo the last change Onyx made")
     lg = sub.add_parser("log", help="show the action log")
