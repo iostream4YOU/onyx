@@ -53,6 +53,7 @@ class Step:
     label: str = ""                # name shown on the action's chip
     prepare: Callable[[dict], dict] | None = None  # works out the tool's args when the step runs
     use_output: bool = False       # reply with what the tool reported (e.g. the real song title), not `say`
+    note: str = ""                 # e.g. "Google Chrome isn't installed": said before the step
 
 
 @dataclass
@@ -106,6 +107,23 @@ def normalize(text: str) -> str:
 
 def _browser_name(x: str) -> str | None:
     return BROWSERS.get(x.lower().strip().removeprefix("the ").strip())
+
+
+def _installed(browser: str | None) -> tuple[str | None, str]:
+    """The browser to really use, and a note if it had to stand in ("Google Chrome isn't installed")."""
+    if not browser:
+        return None, ""
+    try:
+        from onyx.tools.apps import resolve_browser
+
+        app, _, note = resolve_browser(browser)
+        return app, (f"{browser} isn't installed" if note else "")
+    except Exception:
+        return browser, ""
+
+
+def _with_note(note: str, say: str) -> str:
+    return f"{note}, so {say[0].lower() + say[1:]}" if note else say
 
 
 def _num(x: str) -> float | None:
@@ -329,11 +347,11 @@ def _search_clause(t: str) -> Step | None:
     if where and where in SITE_SEARCH and where not in ("google",):
         url = site_search_url(where, rest)
         return Step(say=f"Searching {SITE_NAMES[where]} for {rest}", tool="open_url", args={"url": url})
-    browser = _browser_name(where) if where else None
+    browser, note = _installed(_browser_name(where) if where else None)
     args = {"query": rest}
     if browser:
         args["browser"] = browser
-    return Step(say=f"Searching for {rest}" + (f" in {browser.removesuffix(' Browser')}" if browser else ""),
+    return Step(say=_with_note(note, f"Searching for {rest}" + (f" in {browser.removesuffix(' Browser')}" if browser else "")),
                 tool="search_web", args=args)
 
 
@@ -394,6 +412,7 @@ def _open_clause(t: str) -> Step | None:
     if via and not browser:
         # "open notes in a new window" etc.: not something we parse confidently
         return None
+    browser, via_note = _installed(browser)
     low = x.lower().removesuffix(" folder").strip()
     if x.lower().endswith(" folder") or low in ("downloads", "documents", "desktop"):
         if low in FOLDERS:
@@ -403,7 +422,8 @@ def _open_clause(t: str) -> Step | None:
         args = {"url": QUICK_SITES[low]}
         if browser:
             args["browser"] = browser
-        return Step(say=f"Opening {QUICK_NAMES.get(args['url'], x)}", tool="open_url", args=args)
+        where = f" in {browser.removesuffix(' Browser')}" if browser else ""
+        return Step(say=_with_note(via_note, f"Opening {QUICK_NAMES.get(args['url'], x)}{where}"), tool="open_url", args=args)
     if low in SITES or re.fullmatch(r"[\w-]+(\.[\w-]+)*\.(com|org|net|io|ai|dev|app|co|in|edu|gov|me|tv)(/\S*)?", low):
         try:
             _check_url(low)
@@ -415,7 +435,8 @@ def _open_clause(t: str) -> Step | None:
         from onyx.tools.web import SITE_NAMES
 
         name = low if "." in low else SITE_NAMES.get(low, low.capitalize())
-        return Step(say=f"Opening {name}", tool="open_url", args=args)
+        where = f" in {browser.removesuffix(' Browser')}" if browser else ""
+        return Step(say=_with_note(via_note, f"Opening {name}{where}"), tool="open_url", args=args)
     if browser or len(low.split()) > 4 or not low:
         return None
     from onyx.mac.osa import MacError
@@ -425,14 +446,18 @@ def _open_clause(t: str) -> Step | None:
         app, _ = resolve_app(low)
     except (MacError, Exception):
         named = _browser_name(low)
-        if named:  # a browser the user doesn't have
-            return Step(say="", action=lambda a, n=named: _missing(n), args={"missing": named}, label="browser")
+        if named:  # a browser the user doesn't have: use their preferred one (e.g. Brave) and say so
+            from onyx.tools.apps import preferred_browser
+
+            try:
+                pref, _ = preferred_browser()
+            except Exception:
+                return None
+            short = pref.removesuffix(" Browser")
+            return Step(say=f"{named} isn't installed, so opening {short}", tool="open_app", args={"name": pref},
+                        note=f"{named} isn't installed")
         return None
     return Step(say=f"Opening {app}", tool="open_app", args={"name": app})
-
-
-def _missing(app: str) -> str:
-    raise RuntimeError(f"{app} isn't installed on this Mac.")
 
 
 def _open_folder(target: str) -> str:
@@ -596,19 +621,14 @@ def _merge(steps: list[Step]) -> list[Step]:
         prev = out[-1] if out else None
         if prev is not None and prev.tool == "open_app" and prev.args.get("name") == "Music" and s.tool == "play_song":
             out.pop()  # playing a song opens Music anyway
-        if prev is not None and "missing" in prev.args and (s.tool in ("open_url", "search_web") or "query" in s.args):
-            # "Open Chrome and search X" without Chrome: do the search in the default browser and say so.
-            missing = prev.args["missing"]
-            out.pop()
-            s.say = f"{missing} isn't installed, so {s.say[0].lower() + s.say[1:]} in your default browser"
-            out.append(s)
-            continue
         if (prev is not None and prev.tool == "open_app" and prev.args.get("name") in BROWSERS.values()
                 and "browser" not in s.args and (s.tool in ("open_url", "search_web") or "query" in s.args and s.action)):
             browser = prev.args["name"]
             out.pop()
             s.args["browser"] = browser
             s.say = f"{s.say} in {browser.removesuffix(' Browser').removeprefix('Google ')}"
+            if prev.note:  # "Open Chrome and search X" without Chrome: it happened in the preferred browser
+                s.say = f"{prev.note}, so {s.say[0].lower() + s.say[1:]}"
         out.append(s)
     return out
 

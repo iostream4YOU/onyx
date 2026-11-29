@@ -46,9 +46,10 @@ def _browser(name: str) -> tuple[str, str] | None:
     """Resolve "brave", "chrome", "safari", ... to an installed browser app."""
     if not name.strip():
         return None
-    from onyx.tools.apps import resolve_app
+    from onyx.tools.apps import resolve_browser
 
-    return resolve_app(name)
+    app, path, _ = resolve_browser(name)  # Chrome isn't installed? The preferred browser (e.g. Brave)
+    return app, path
 
 
 def _open(url: str, browser: str) -> str:

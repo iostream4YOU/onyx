@@ -127,7 +127,7 @@ def instant() -> None:
         if not calc0:
             check("open app", "open calculator", lambda r: (running("Calculator"), "not running"), settle=1.5)
             check("quit app", "quit calculator", lambda r: (not running("Calculator"), "still running"), settle=1.5)
-        check("missing browser", "open chrome", lambda r: ("isn't installed" in r["answer"], r["answer"]), expect_refusal=True)
+        check("chrome -> brave", "open chrome", lambda r: ("Brave" in r["answer"] and running("Brave Browser"), r["answer"]), settle=1.5)
         check("play a song", "play blinding lights on apple music",
               lambda r: ("playing|Blinding Lights" in music_state(), music_state()), settle=2.5, timeout=40)
         check("what's playing", "what's playing", lambda r: ("Blinding" in r["answer"], r["answer"]))

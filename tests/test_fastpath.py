@@ -62,10 +62,24 @@ def test_compound_request_from_the_nixi_demo_becomes_one_step():
                       "browser": "Brave Browser"})]
 
 
-def test_browser_that_is_not_installed_falls_back_and_says_so():
+def test_a_browser_that_is_not_installed_is_replaced_by_the_preferred_one(monkeypatch):
+    monkeypatch.setenv("ONYX_BROWSER", "Brave Browser")  # "use Brave instead of Chrome"
     p = fastpath.parse("open chrome and search up the avengers trailer in youtube")
-    assert [s.tool for s in p.steps] == ["open_url"] and "browser" not in p.steps[0].args
-    assert "Google Chrome isn't installed" in p.summary
+    assert [s.tool for s in p.steps] == ["open_url"] and p.steps[0].args["browser"] == "Brave Browser"
+    assert p.summary == "Google Chrome isn't installed, so searching YouTube for the avengers trailer in Brave."
+    assert steps("open chrome") == [("open_app", {"name": "Brave Browser"})]
+    assert steps("search best laptops on chrome") == [("search_web", {"query": "best laptops", "browser": "Brave Browser"})]
+    assert steps("open youtube in chrome") == [("open_url", {"url": "youtube", "browser": "Brave Browser"})]
+
+
+def test_tools_fall_back_to_the_preferred_browser_too(monkeypatch):
+    # the model may still ask for Chrome: open_app / open_url / search_web use the preferred browser instead
+    monkeypatch.setenv("ONYX_BROWSER", "Brave Browser")
+    from onyx.tools.apps import resolve_browser
+
+    app, _, note = resolve_browser("chrome")
+    assert app == "Brave Browser" and note == "Google Chrome isn't installed, so I used Brave Browser."
+    assert resolve_browser("safari")[2] == ""  # an installed browser is used as asked
 
 
 def test_sequences_keep_their_order():

@@ -188,6 +188,10 @@ Self-learning: quit the notch app, then `onyx learn` (about 40 minutes); `onyx l
 
 Choose a voice: `onyx voices --play` to hear them all, then `onyx voices bm_george --set`.
 
+Preferred browser: when you name a browser you don't have ("open Chrome and search…"), ONYX uses yours instead
+and says so. It's the `browser` setting in `~/.onyx/settings.json` (e.g. `"Brave Browser"`), or `ONYX_BROWSER`,
+falling back to the Mac's default browser.
+
 Live check (with ONYX running): `.venv/bin/python scripts/live_check.py [--model]` drives the real app through
 `onyx://ask` and verifies the effect on the Mac (volume and brightness levels, apps opening and quitting, Music
 playing, alarms ringing), then restores your settings.

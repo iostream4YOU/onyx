@@ -100,6 +100,54 @@ def resolve_app(name: str) -> tuple[str, str]:
     raise MacError(f"I couldn't find an app called '{name}'.{hint}")
 
 
+BROWSER_NAMES = {"chrome", "google chrome", "brave", "brave browser", "safari", "firefox", "arc", "edge",
+                 "microsoft edge", "opera", "vivaldi", "orion", "zen", "zen browser", "chromium"}
+
+
+def is_browser_name(name: str) -> bool:
+    return name.lower().strip().removeprefix("the ").removesuffix(" browser").strip() in BROWSER_NAMES \
+        or name.lower().strip() in BROWSER_NAMES
+
+
+def preferred_browser() -> tuple[str, str]:
+    """(name, path) of the browser to use when the one asked for isn't installed: the `browser`
+    setting if it's installed (e.g. "Brave Browser"), else the Mac's default browser, else Safari."""
+    import os
+
+    from onyx import settings
+
+    want = os.environ.get("ONYX_BROWSER") or settings.get("browser", "")
+    if want:
+        try:
+            return resolve_app(want)
+        except MacError:
+            pass
+    try:
+        from AppKit import NSWorkspace
+        from Foundation import NSURL
+
+        url = NSWorkspace.sharedWorkspace().URLForApplicationToOpenURL_(NSURL.URLWithString_("https://example.com"))
+        if url is not None:
+            return Path(str(url.path())).stem, str(url.path())
+    except Exception:
+        pass
+    return resolve_app("safari")
+
+
+def resolve_browser(name: str) -> tuple[str, str, str]:
+    """(name, path, note) for a browser; a browser that isn't installed falls back to the preferred
+    one, and `note` says so ("Google Chrome isn't installed, so I used Brave Browser")."""
+    try:
+        app, path = resolve_app(name)
+        return app, path, ""
+    except MacError:
+        if not is_browser_name(name):
+            raise
+        app, path = preferred_browser()
+        asked = {"chrome": "Google Chrome", "edge": "Microsoft Edge"}.get(name.lower().strip(), name.strip().title())
+        return app, path, f"{asked} isn't installed, so I used {app}."
+
+
 @tool(Risk.CHANGE)
 def open_app(name: str) -> ToolOutput:
     """Open an app, or bring it to the front if it's already running.
@@ -107,11 +155,15 @@ def open_app(name: str) -> ToolOutput:
     Args:
         name: App name like "Safari", "Spotify" or "Notes". Approximate names are fine.
     """
-    app, path = resolve_app(name)
+    note = ""
+    if is_browser_name(name):
+        app, path, note = resolve_browser(name)  # "open Chrome" without Chrome: the preferred browser
+    else:
+        app, path = resolve_app(name)
     was_running = find_running(app) is not None
     subprocess.run(["open", "-a", path], check=True, capture_output=True, timeout=20)
     undo = None if was_running else {"kind": "quit_app", "app": app}
-    return ToolOutput(f"{app} is open and in front.", undo=undo, summary=f"Opened {app}")
+    return ToolOutput(f"{note + ' ' if note else ''}{app} is open and in front.", undo=undo, summary=f"Opened {app}")
 
 
 @tool(Risk.CHANGE)
