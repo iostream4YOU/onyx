@@ -85,6 +85,63 @@ def test_commands():
     assert s.requests.get_nowait() == ("__undo__", "button")
 
 
+def test_music_remembers_an_explicit_correction_after_failed_lookup():
+    from onyx.mac.osa import MacError
+
+    queries = []
+
+    def play(query):
+        queries.append(query)
+        if "Weakened" in query:
+            raise MacError("No matching track")
+        return "Playing Heartless by The Weeknd in Apple Music."
+
+    s, _ = make([], mocks={"play_song": play})
+    s.run_request("Play Heartless by the Weakened.", "ptt")
+    s.run_request("I meant The Weeknd.", "ptt")
+    s.run_request("Play Heartless by the Weakened.", "ptt")
+    assert queries == ["Heartless by the Weakened", "Heartless by The Weeknd", "Heartless by The Weeknd"]
+
+
+def test_requested_screen_read_starts_before_thinking():
+    for request in ("What is happening on my screen?", "What's going on on my screen?"):
+        s, buf = make(["Your editor is visible."], mocks={"look_at_screen": lambda scope: "Editor"})
+        s.run_request(request, "ptt")
+        ev = events(buf)
+        stages = [e["state"] if e["type"] == "status" else e["phase"]
+                  for e in ev if e["type"] in ("status", "tool")]
+        assert stages == ["reading", "start", "end", "thinking"]
+        assert any(e.get("name") == "look_at_screen" and e.get("args") == {"scope": "all"} for e in ev)
+
+
+def test_simple_screen_question_speaks_observed_text_without_model(monkeypatch):
+    from types import SimpleNamespace
+
+    from onyx.tools import screen
+    from onyx.vision.layout import Line, Window
+
+    window = Window("Terminal", "Traceback", 0, 100, 500, 500)
+    state = SimpleNamespace(front_app="Terminal", windows=[window], lines=[
+        Line("Other app text", 550, 110, 100, 15, 1),
+        Line("Traceback (most recent call last):", 30, 120, 100, 15, 1),
+        Line("ValueError: invalid input", 30, 140, 100, 15, 1),
+    ])
+    watcher = SimpleNamespace(state=state, private_apps={"Passwords"})
+    monkeypatch.setattr(screen, "has_permission", lambda: True)
+    monkeypatch.setattr(screen, "_live", lambda: watcher)
+    monkeypatch.setattr(screen, "visible_windows", lambda: [window])
+    monkeypatch.setattr(screen, "frontmost_app", lambda: "Terminal")
+    s, buf = make([])
+    s.run_request("What's on my screen?", "ptt")
+    answer = next(e for e in events(buf) if e["type"] == "answer")
+    assert answer["fast"] and answer["text"] == "Terminal is in front. I can read “ValueError: invalid input”"
+    assert s.agent.history_tainted()
+    assert any(m["role"] == "tool" and m["content"].startswith("<untrusted") for m in s.agent.history)
+    assert "ValueError" not in s.agent.history[-1]["content"]
+    monkeypatch.setattr(screen, "frontmost_app", lambda: "Passwords")
+    assert screen.screen_overview() == "Passwords is in front. Its contents are private."
+
+
 def test_idle_speech_models_are_unloaded_to_free_memory():
     import io
 

@@ -17,6 +17,12 @@ def test_times_resolve_to_the_next_such_moment():
     assert resolve_time("7", NOW) == dt.datetime(2026, 11, 29, 19, 0)         # "7" at 3:30 pm: this evening
 
 
+def test_spoken_number_words_are_understood():
+    assert resolve_time("in ten seconds", NOW) == dt.datetime(2026, 11, 29, 15, 30, 10)
+    assert resolve_time("in forty five minutes", NOW) == dt.datetime(2026, 11, 29, 16, 15)
+    assert resolve_time("at seven am", NOW) == dt.datetime(2026, 11, 30, 7, 0)
+
+
 def test_alarm_rings_saves_and_cancels(sandbox, monkeypatch):
     monkeypatch.setattr("onyx.tools.alarms.subprocess.run", lambda *a, **k: None)  # no sound in tests
     a = Alarms()

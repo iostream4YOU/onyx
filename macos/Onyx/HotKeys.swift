@@ -12,6 +12,7 @@ import ApplicationServices
 final class HotKeys {
     private weak var model: OnyxModel?
     private var tap: CFMachPort?
+    private var tapThread: Thread?
     private var monitors: [Any] = []
     private var mode: String?
     private var downAt = Date()
@@ -47,6 +48,7 @@ final class HotKeys {
             switch type {
             case .tapDisabledByTimeout, .tapDisabledByUserInput:
                 if let tap = me.tap { CGEvent.tapEnable(tap: tap, enable: true) }
+                DispatchQueue.main.async { me.tapWasOff(type == .tapDisabledByTimeout ? "timeout" : "user input") }
             case .keyDown:
                 DispatchQueue.main.async { me.otherKey() }
             case .flagsChanged:
@@ -61,11 +63,31 @@ final class HotKeys {
         guard let tap = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .headInsertEventTap, options: .listenOnly,
                                           eventsOfInterest: CGEventMask(mask), callback: callback,
                                           userInfo: Unmanaged.passUnretained(self).toOpaque()) else { return false }
+        // The tap gets its own thread and run loop. On the main thread, a busy moment (a big UI update while
+        // another app launches) can make macOS switch the tap off for a while, and a key release that
+        // arrives then is lost, leaving ONYX listening with the key already up.
         let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
-        CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
-        CGEvent.tapEnable(tap: tap, enable: true)
         self.tap = tap
+        let thread = Thread {
+            CFRunLoopAddSource(CFRunLoopGetCurrent(), source, .commonModes)
+            CGEvent.tapEnable(tap: tap, enable: true)
+            CFRunLoopRun()
+        }
+        thread.name = "onyx-hotkeys"
+        thread.qualityOfService = .userInteractive
+        thread.start()
+        tapThread = thread
         return true
+    }
+
+    /// macOS switched the tap off for a moment, so a key release may have been missed: if the held talk key
+    /// isn't actually down any more, finish as if it had been released.
+    private func tapWasOff(_ why: String) {
+        Log.write("hotkeys: event tap was switched off (\(why)), back on")
+        guard let mode else { return }
+        let flags = CGEventSource.flagsState(.combinedSessionState).rawValue
+        let mask = mode == "command" ? Self.rightCommandMask : Self.rightOptionMask
+        if flags & mask == 0 { release(mode) }
     }
 
     private func installMonitors() {

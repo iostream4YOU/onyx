@@ -84,6 +84,29 @@ def selection_prefetch(request: str) -> ToolCall | None:
     return ToolCall("get_selected_text", {}) if _SELECTION.search(request) else None
 
 
+_CURRENT_SCREEN = re.compile(
+    r"\b(?:what|which)(?:'s|\s+(?:[\w-]+\s+){0,4}(?:is|are))\s+"
+    r"(?:(?:currently|visible|shown|displayed|showing)\s+)*"
+    r"(?:on\s+(?:(?:my|the|this)\s+)?screen|in\s+(?:the\s+)?front\s+window)\b"
+    r"|\bwhat\s+am\s+i\s+looking\s+at\b"
+    r"|\b(?:what|which)\s+(?:does|is)\s+(?:my|the)\s+screen\s+(?:show|showing|say)\b",
+    re.I,
+)
+_SCREEN_OVERVIEW = re.compile(
+    r"(?:(?:can|could|would) you\s+)?(?:please\s+)?"
+    r"(?:(?:look at|read|describe|check)\s+(?:my|the|this)\s+screen"
+    r"|(?:tell me\s+)?what(?:'s| is)\s+(?:happening|going on)\s+on\s+(?:my|the|this)\s+screen)"
+    r"(?:\s+(?:right now|now|please))?[.!?]*", re.I)
+
+
+def screen_prefetch(request: str) -> ToolCall | None:
+    if _SCREEN_OVERVIEW.fullmatch(request.strip().replace("’", "'")):
+        return ToolCall("look_at_screen", {"scope": "all"})
+    if _CURRENT_SCREEN.search(request):
+        return ToolCall("look_at_screen", {"scope": "front window"})
+    return None
+
+
 def suggest_read_tool(request: str) -> str | None:
     for pattern, name in _READ_HINTS:
         if pattern.search(request):
@@ -171,7 +194,7 @@ class Agent:
         self.mocks = mocks or {}
         self.context_fn = context_fn or (lambda: {})
         self.clock = clock
-        self.prefetchers = [selection_prefetch] + list(prefetchers or [])
+        self.prefetchers = [selection_prefetch, screen_prefetch] + list(prefetchers or [])
         # Past turns. Each records whether untrusted text is still inside it and how
         # many turns ago it happened.
         self._turns: list[dict] = []
@@ -214,19 +237,20 @@ class Agent:
         history = self.history
         self._request = request
 
-        ctx = self.context_fn()
-        memories = self.memory.relevant(request, k=3) if self.memory is not None else []
-        context = context_block(self.clock(), ctx.get("front_app", ""), memories, ctx.get("user_name", ""),
-                                ctx.get("attachments", ""), ctx.get("skills", ""))
-        turn: list[dict] = [{"role": "user", "content": user_message(request, context)}]
-
         # Prefetch: when a request clearly needs some data first ("search what I selected", a question about
         # an attached PDF), read it up front so the small model doesn't have to infer that step.
+        turn: list[dict] = []
         for rule in self.prefetchers:
             call = rule(request)
             if call is not None and call.name in self.tools:
                 turn.append({"role": "assistant", "content": "<tool_call>\n" + json.dumps({"name": call.name, "arguments": call.arguments}) + "\n</tool_call>"})
                 turn.append({"role": "tool", "content": self._execute(call, result, emit)})
+
+        ctx = self.context_fn()
+        memories = self.memory.relevant(request, k=3) if self.memory is not None else []
+        context = context_block(self.clock(), ctx.get("front_app", ""), memories, ctx.get("user_name", ""),
+                                ctx.get("attachments", ""), ctx.get("skills", ""))
+        turn.insert(0, {"role": "user", "content": user_message(request, context)})
 
         final = ""
         for step in range(self.max_steps):
@@ -319,6 +343,7 @@ class Agent:
         said: list[str] = []
         outputs: list[str] = []
         failure = ""
+        carries_untrusted = False
         for step in plan.steps:
             if step.tool:
                 n = len(result.calls)
@@ -334,7 +359,9 @@ class Agent:
                 if step.say and not getattr(step, "use_output", False):
                     said.append(step.say)
                 else:
-                    outputs.append(out.splitlines()[0] if out else "Done.")
+                    display = rec.output if out.startswith("<untrusted") else out
+                    outputs.append(display.splitlines()[0] if display else "Done.")
+                carries_untrusted |= out.startswith("<untrusted")
                 continue
             name = step.label or "action"
             shown = {k: v for k, v in step.args.items() if k != "missing"}
@@ -363,8 +390,8 @@ class Agent:
             if said:
                 lead = ", then ".join([said[0]] + [s[0].lower() + s[1:] for s in said[1:]]) + "."
             text = " ".join(x for x in [lead] + outputs if x).strip() or "Done."
-        turn.append({"role": "assistant", "content": text})
-        self._commit(turn)
+        turn.append({"role": "assistant", "content": "I showed the requested information." if carries_untrusted else text})
+        self._commit(turn, carries_untrusted=carries_untrusted)
         result.text = text
         result.total_ms = (time.perf_counter() - t0) * 1000
         return result
@@ -387,11 +414,11 @@ class Agent:
         emit("tool_start", {"name": t.name, "args": args, "decision": verdict.decision.value, "risk": int(verdict.risk)})
         start = time.perf_counter()
 
-        def finish(decision: str, ok: bool, output: str) -> str:
+        def finish(decision: str, ok: bool, output: str, *, model_text: str | None = None) -> str:
             ms = (time.perf_counter() - start) * 1000
             result.calls.append(CallRecord(t.name, args, decision, ok, output[:300], ms, int(verdict.risk)))
             emit("tool_end", {"name": t.name, "ok": ok, "ms": ms, "decision": decision, "output": output[:300]})
-            return output
+            return output if model_text is None else model_text
 
         if verdict.decision == Decision.DENY:
             self._log(t.name, args, "blocked", reason=verdict.reason)
@@ -420,8 +447,8 @@ class Agent:
             text = text[:cap] + f"\n[... truncated, {len(out.text)} chars total]"
         if t.untrusted:
             result.tainted = True
-            text = wrap_untrusted(t.name, text, self._request)
-        return finish("allow" if verdict.decision == Decision.ALLOW else "confirmed", True, text)
+        return finish("allow" if verdict.decision == Decision.ALLOW else "confirmed", True, text,
+                      model_text=wrap_untrusted(t.name, text, self._request) if t.untrusted else None)
 
     def _log(self, name: str, args: dict, status: str, **kw) -> None:
         if self.journal is not None and name not in self.mocks:

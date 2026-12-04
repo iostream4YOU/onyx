@@ -246,12 +246,13 @@ def _levels_clause(t: str) -> Step | None:
     if re.fullmatch(rf"(?:make\s+)?(?:the\s+)?screen\s+(brighter|dimmer|darker)|(?:dim|darken)\s+(?:the\s+)?(?:screen|display)", t, re.I):
         return _level_step("brightness", steps=2 if "brighter" in t.lower() else -2)
     # follow-ups: "more", "a bit more", "even more", "again", "less", "lower"
-    if ctx.get("setting") and ctx.get("steps"):
-        s = ctx["steps"]
-        if re.fullmatch(r"(?:a\s+(?:bit|little)\s+|even\s+|some\s+)?more|again|(?:do\s+it\s+)?again|keep\s+going|higher|up\s+more", t, re.I):
-            return _level_step(ctx["setting"], steps=(1 if "bit" in t or "little" in t else abs(s)) * (1 if s > 0 else -1))
-        if re.fullmatch(r"(?:a\s+(?:bit|little)\s+)?less|(?:a\s+bit\s+)?lower|back\s+down|too\s+much", t, re.I):
-            return _level_step(ctx["setting"], steps=-(1 if ("bit" in t or "little" in t or "too" in t) else max(1, abs(s) // 2)) * (1 if s > 0 else -1))
+    if ctx.get("setting"):
+        s = ctx.get("steps") or 2  # after an exact level ("brightness to 40") a nudge is the usual 2 steps up
+        followup = t.casefold()
+        if re.fullmatch(r"(?:a\s+(?:bit|little)\s+|even\s+|some\s+)?more(?:\s+than\s+that)?|(?:do\s+it\s+)?again|keep\s+going|higher|up\s+more", followup):
+            return _level_step(ctx["setting"], steps=(1 if "bit" in followup or "little" in followup else abs(s)) * (1 if s > 0 else -1))
+        if re.fullmatch(r"(?:a\s+(?:bit|little)\s+)?less(?:\s+than\s+that)?|(?:a\s+bit\s+)?lower|back\s+down|too\s+much", followup):
+            return _level_step(ctx["setting"], steps=-(1 if ("bit" in followup or "little" in followup or "too" in followup) else max(1, abs(s) // 2)) * (1 if s > 0 else -1))
     if re.fullmatch(r"(?:mute|mute (?:it|the sound|the volume|my mac|the mac|audio)|be quiet|silence)", t, re.I):
         return Step(say="Muted", action=lambda a: _mute(True), label="mute")
     if re.fullmatch(r"unmute(?: (?:it|the sound|the volume|my mac|audio))?", t, re.I):
@@ -512,16 +513,30 @@ def _reminder_clause(t: str) -> Step | None:
     return Step(say=f"Reminder set: {title}", tool="create_reminder", args={"title": title[0].upper() + title[1:], "due": when})
 
 
+_ANOTHER_SONG = re.compile(
+    r"(?:play|put on)\s+(?:another(?:\s+(?:song|track|one))?|something else)\s+"
+    r"(?:by|from)\s+(?:him|her|them|(?:the\s+)?same artist)(?:\s+on\s+apple music)?", re.I)
+_ARTIST_CORRECTION = re.compile(r"(?:actually\s*[, ]\s*)?(?:i meant|make that)\s+(?:by\s+)?([^,;.!?]+)", re.I)
+
+
 def _song_clause(t: str) -> Step | None:
     """"play Blinding Lights on Apple Music", "play Kesariya by Arijit Singh", "play some lo-fi"."""
+    if _ANOTHER_SONG.fullmatch(t):
+        return Step(say="Playing another song by the same artist", tool="play_another_by_artist", use_output=True)
     m = re.fullmatch(r"(?:play|put on|start playing|queue up)\s+(?:the\s+song\s+|the\s+track\s+|some\s+)?(.+?)"
                      r"(?:\s+(?:on|in|using|with|from)\s+(?:the\s+)?(?:apple\s+music|music(?:\s+app)?|itunes))?", t, re.I)
     if not m:
         return None
     q = m.group(1).strip(" \"'")
+    corrected = re.fullmatch(r"(.+?)\s+by\s+[^,;]+?[\s,—-]+actually\s*[, ]\s*(?:make that\s+)?by\s+([^,;]+)", q, re.I)
+    if corrected:
+        q = f"{corrected[1].strip()} by {corrected[2].strip()}"
+    elif re.search(r"\bactually\b", q, re.I):
+        return None
     if re.fullmatch(r"(?:it|that|this|music|a song|songs|something|anything|the (?:next|previous|last|first|second|third)\b.*|"
                     r"(?:the )?(?:first|second|third|top)\b.*|.*\b(?:video|youtube|spotify)\b.*)", q, re.I) or len(q) > 80:
         return None
+    q = _context.get().get("music_corrections", {}).get(q.casefold(), q)
     return Step(say=f"Playing {q} in Apple Music", tool="play_song", args={"query": q}, use_output=True)
 
 
@@ -584,9 +599,23 @@ CLAUSES = [_time_clause, _levels_clause, _mode_clause, _alarm_clause, _timer_cla
            _first_result_clause, _search_clause, _song_clause, _reminder_clause, _quit_clause, _open_clause]
 
 
+_BARE_STOP = re.compile(r"(?:ok(?:ay)?\s+)?(?:stop(?:\s+it)?|turn it off|silence|dismiss|enough|i'?m awake)", re.I)
+_WRITE_NOTE = re.compile(
+    r"(?:open (?:apple )?notes and (?:write|create) a (?:new )?note|"
+    r"create a (?:new )?note in (?:apple )?notes) that says[:,]?\s+(\S.*)", re.I | re.S)
+_QUICK_SCREEN_OVERVIEW = re.compile(
+    r"(?:look at|describe)\s+(?:my|the|this)\s+screen|"
+    r"what(?:'s| is)\s+(?:(?:visible|shown)\s+)?on\s+(?:(?:my|the|this)\s+)?screen", re.I)
+
+
 def _clause(t: str, voice: bool) -> Step | None:
     if not t:
         return None
+    if _BARE_STOP.fullmatch(t):
+        from onyx.tools.alarms import ALARMS
+
+        if ALARMS.ringing is not None:  # while an alarm rings, a bare "stop" means the alarm, not the music
+            return Step(say="Alarm stopped", action=lambda a: _alarm_stop(), label="alarm", use_output=True)
     for fn in CLAUSES + ([_type_clause] if voice else []):
         step = fn(t)
         if step is not None:
@@ -641,7 +670,21 @@ def parse(text: str, voice: bool = False, context: dict | None = None) -> Plan |
     t = normalize(text)
     if not t or len(t) > 240:
         return None
+    if _QUICK_SCREEN_OVERVIEW.fullmatch(t):
+        return Plan([Step(say="Looking at your screen", tool="screen_overview", use_output=True)])
+    # Match the original so normalization and clause splitting never change dictated content.
+    note = _WRITE_NOTE.fullmatch(text.strip())
+    if note and any(ch.isalnum() for ch in note[1]):
+        return Plan([Step(say="Creating a note", tool="write_note", args={"text": note[1]}, use_output=True)])
     ctx = dict(context or {})
+    correction = _ARTIST_CORRECTION.fullmatch(t)
+    previous_song = ctx.get("music_query")
+    if correction and previous_song and len(correction[1].split()) <= 6:
+        title = re.split(r"\s+by\s+", previous_song, maxsplit=1, flags=re.I)[0]
+        query = f"{title} by {correction[1].strip()}"
+        return Plan([Step(say=f"Playing {query} in Apple Music", tool="play_song",
+                          args={"query": query}, use_output=True)],
+                    context={"music_correction": previous_song})
     token = _context.set(ctx)
     try:
         steps = _sequence(t, voice)

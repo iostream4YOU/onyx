@@ -18,3 +18,14 @@ def sandbox(tmp_path):
     runtime.override(mem, jr)
     yield home, mem, jr
     set_config(old)
+
+
+@pytest.fixture(autouse=True)
+def _keep_traces_out_of_the_real_log(tmp_path, monkeypatch):
+    """Requests run by tests must not land in the user's ~/.onyx/traces.jsonl."""
+    from onyx import app
+
+    real = app.write_trace
+    monkeypatch.setattr(app, "write_trace",
+                        lambda request, result, extra=None, cfg=None:
+                        real(request, result, extra, cfg or Config(data_dir=tmp_path)))

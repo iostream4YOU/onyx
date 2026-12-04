@@ -133,14 +133,22 @@ class Alarms:
 ALARMS = Alarms()
 
 
+_NUMBER_WORDS = {"one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7, "eight": 8, "nine": 9,
+                 "ten": 10, "eleven": 11, "twelve": 12, "fifteen": 15, "twenty": 20, "thirty": 30, "forty": 40,
+                 "forty five": 45, "forty-five": 45, "fifty": 50, "sixty": 60, "ninety": 90}
+
+
 def resolve_time(when: str, now: dt.datetime | None = None) -> dt.datetime:
     """"7am", "6:30", "tomorrow at 9", "in 20 minutes" -> the next such moment (today's 7 am, if it's passed, is tomorrow)."""
+    import re
+
     now = now or dt.datetime.now()
-    text = when.strip()
+    # Speech recognition sometimes writes numbers as words ("in ten seconds", "at seven am").
+    text = re.sub(rf"\b({'|'.join(sorted(_NUMBER_WORDS, key=len, reverse=True))})\b",
+                  lambda m: str(_NUMBER_WORDS[m.group(1).lower()]), when.strip(), flags=re.I)
     bare = text.lower().removeprefix("at ").strip()
     if bare.isdigit():  # "7" alone: the next 7 o'clock, morning or evening
         text = f"at {bare}"
-    import re
 
     rel = re.fullmatch(r"in\s+(an?|\d+(?:\.\d+)?)\s*(second|sec|minute|min|hour|hr)s?", bare)
     if rel:  # "in 20 minutes": exactly that long from now, to the second

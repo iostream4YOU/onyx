@@ -4,11 +4,12 @@ answers come from the continuously updated view of the screen."""
 from __future__ import annotations
 
 import threading
+import re
 from typing import Literal
 
 from onyx.safety.journal import undo_handler
 from onyx.tools.registry import Risk, ToolOutput, tool
-from onyx.vision.live import get_watcher
+from onyx.vision.live import PERMISSION_MSG, frontmost_app, get_watcher, has_permission, visible_windows
 
 
 _idle_stop: threading.Timer | None = None
@@ -51,6 +52,42 @@ def look_at_screen(scope: Literal["all", "front window"] = "all") -> str:
         scope: "all" for every visible window, or "front window" for only the app in front.
     """
     return _live().describe_now(scope)
+
+
+@tool(untrusted=True, hidden=True, max_output=300)
+def screen_overview() -> str:
+    """Name the foreground app and read a short excerpt from its visible window."""
+    if not has_permission():
+        raise PermissionError(PERMISSION_MSG)
+    watcher = _live()
+    state = watcher.state
+    app = frontmost_app()
+    if not app:
+        return "I couldn't identify the front app."
+    if app in watcher.private_apps:
+        return f"{app} is in front. Its contents are private."
+    windows = visible_windows()
+    window = next((window for window in windows if window.app == app), None)
+    if window is None:
+        return f"{app} is in front. I couldn't find a visible window for it."
+    heading = f"{app} is in front."
+    if state is None or state.front_app != app or window not in state.windows:
+        return heading
+    from onyx.vision.layout import group_by_window
+
+    label = window.label + (" (front window)" if state.windows[0] == window else "")
+    lines = next((lines for name, lines in group_by_window(state.lines, state.windows) if name == label), [])
+    readable = [" ".join(line.text.split()) for line in sorted(lines, key=lambda line: (line.y, line.x))
+                if line.conf >= 0.5 and len(line.text) >= 12]
+    excerpt = next((line for line in readable if re.match(r"(?:[\w.]+(?:Error|Exception)\b|error\b)", line, re.I)),
+                   readable[0] if readable else "")
+    if excerpt:
+        short = excerpt if len(excerpt) <= 140 else excerpt[:137].rsplit(" ", 1)[0] + "…"
+        return f"{heading} I can read “{short}”"
+    title = " ".join(window.title.split())[:120]
+    if title:
+        return f"{heading} Its window is titled “{title}”."
+    return f"{heading} I couldn't read any text in its front window."
 
 
 @tool(untrusted=True, max_output=3000)

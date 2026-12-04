@@ -167,6 +167,48 @@ def test_hold_to_talk_streams_live_captions_then_sends_on_release():
     assert any(e["type"] == "status" and e["state"] == "listening" for e in events)
 
 
+def test_held_key_releases_directly_to_final_transcription(monkeypatch):
+    s = Server(io.StringIO())
+    s.hands_free = False
+    s.audio.ready = True
+    s.handle({"type": "ptt_start"})
+    block = np.ones(BLOCK, dtype=np.float32)
+    reads = 0
+
+    def read(timeout):
+        nonlocal reads
+        reads += 1
+        if reads == 20:
+            s.handle({"type": "ptt_end"})
+        return block
+
+    def final(audio, engaged, strip_wake_word, mode):
+        assert engaged and mode == "command"
+        assert not s.audio.ready
+        assert '"type": "mic_off"' in s.out.getvalue()
+        assert np.array_equal(audio, np.tile(block, 20))
+        s.quit.set()
+
+    monkeypatch.setattr(s.audio, "read", read)
+    monkeypatch.setattr(s, "_handle_utterance", final)
+    monkeypatch.setattr("onyx.voice.vad.SpeechDetector", lambda: pytest.fail("Unnecessary VAD during held key"))
+    s._duplex()
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+def test_release_while_busy_shuts_manual_mic_and_keeps_wake_mode_if_enabled(cancel):
+    for hands_free in (False, True):
+        s = Server(io.StringIO())
+        s.hands_free = hands_free
+        s.audio.ready = True
+        s.handle({"type": "ptt_start"})
+        s.busy.set()
+        s.handle({"type": "ptt_cancel" if cancel else "ptt_end"})
+        s._end_ptt(keep_state=not cancel)
+        assert not s.listen_now.is_set()
+        assert s.audio.ready == hands_free
+
+
 def test_dictation_types_cleaned_text_instead_of_asking(monkeypatch):
     typed = []
     monkeypatch.setattr("onyx.voice.dictation.insert", lambda text: typed.append(text) or "ok")

@@ -7,3 +7,10 @@ build/
 # Benchmark runs stay local; the latest summary is published.
 bench/results/*
 !bench/results/latest.md
+
+# demo video production (large media)
+video/
+
+# handoff notes for other coding agents (local only)
+AGENTS.md
+onyx_full_code.zip

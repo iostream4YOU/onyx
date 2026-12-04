@@ -61,6 +61,12 @@ class AppAudio:
             except queue.Empty:
                 return
 
+    def input_stopped(self) -> None:
+        """Discard late packets and any partial block when the app releases the device."""
+        self.ready = False
+        self.drain()
+        self._carry = np.empty(0, dtype=np.float32)
+
     # ------------------------------------------------------------------ speech (engine -> app)
 
     def on_played(self, chunk_id: int) -> None:

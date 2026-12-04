@@ -2,9 +2,15 @@
 
 from __future__ import annotations
 
+import re
+import time
+import unicodedata
+from collections import Counter, deque
+from functools import lru_cache
+from difflib import SequenceMatcher
 from typing import Literal
 
-from onyx.mac.osa import MacError, applescript, find_running
+from onyx.mac.osa import MacError, applescript, find_running, q
 from onyx.tools.registry import Risk, tool
 
 PLAYERS = ["Spotify", "Music"]
@@ -42,6 +48,43 @@ def now_playing() -> str:
 
 # ---------------------------------------------------------------- play a named song
 
+def _song_parts(query: str) -> tuple[str, str]:
+    parts = re.split(r"\s+by\s+", query.strip(), maxsplit=1, flags=re.I)
+    return parts[0], parts[1] if len(parts) == 2 else ""
+
+
+def _artist_key(name: str) -> str:
+    name = unicodedata.normalize("NFKD", name.strip().casefold()).removeprefix("the ")
+    return "".join(ch for ch in name if ch.isalnum())
+
+
+def _closest_artist(artist: str, candidates: set[str]) -> str | None:
+    """Accept a close spelling only when it identifies one catalog artist."""
+    key = _artist_key(artist)
+    if not key:
+        return None
+    ranked = sorted(
+        ((SequenceMatcher(None, key, _artist_key(name), autojunk=False).ratio(), name) for name in candidates),
+        reverse=True,
+    )
+    if not ranked:
+        return None
+    consonants = re.sub("[aeiou]", "", key)
+    if len(consonants) >= 4:
+        # ASR can insert or drop vowel sounds while keeping the consonants intact.
+        ranked = sorted(
+            ((max(score, 0.93) if score >= 0.70 and re.sub("[aeiou]", "", _artist_key(name)) == consonants
+              else score, name) for score, name in ranked),
+            reverse=True,
+        )
+    score, name = ranked[0]
+    runner_up = ranked[1][0] if len(ranked) > 1 else 0.0
+    if score == 1.0 or (len(key) >= 5 and score >= 0.8):
+        if score - runner_up >= 0.08:
+            return name
+    return None
+
+
 def _store_country() -> str:
     try:
         from Foundation import NSLocale
@@ -53,32 +96,96 @@ def _store_country() -> str:
 
 def _library_play(query: str) -> str:
     """Play the best match from the user's own Music library, if it's there."""
-    from onyx.mac.osa import q
-
+    title, artist = _song_parts(query)
     out = applescript(f'''tell application "Music"
-        set r to (search library playlist 1 for {q(query)} only songs)
-        if (count of r) is 0 then return ""
-        play item 1 of r
-        return (name of item 1 of r) & " by " & (artist of item 1 of r)
+        set r to (search library playlist 1 for {q(title)} only songs)
+        repeat with candidate in r
+            set songName to name of candidate
+            set songArtist to artist of candidate
+            if {q(artist)} is "" or (songName is {q(title)} and songArtist is {q(artist)}) then
+                play candidate
+                return songName & " by " & songArtist
+            end if
+        end repeat
+        return ""
     end tell''', timeout=12)
     return out.strip()
 
 
-def catalog_lookup(query: str, country: str = "") -> dict | None:
-    """Find a song in the Apple Music catalog (Apple's public search, no account needed)."""
+def _resume_current_track(query: str) -> str:
+    """Skip the catalog when Music already has the exact requested track loaded."""
+    if find_running("Music") is None:
+        return ""
+    title, artist = _song_parts(query)
+    return applescript(f'''tell application "Music"
+        if not (exists current track) then return ""
+        set songName to name of current track
+        set songArtist to artist of current track
+        if songName is not {q(title)} then return ""
+        if {q(artist)} is not "" and songArtist is not {q(artist)} then return ""
+        if player state is not playing then play
+        repeat 6 times
+            if player state is playing then return songName & " by " & songArtist
+            delay 0.15
+        end repeat
+        return ""
+    end tell''', timeout=3)
+
+
+@lru_cache(maxsize=128)
+def _search_catalog(country: str, term: str, filters: tuple, interval: int) -> tuple[dict, ...]:
+    """Cache Apple's public catalog results in memory in five-minute intervals."""
     import json
     import urllib.parse
     import urllib.request
 
-    params = urllib.parse.urlencode({"term": query, "entity": "song", "limit": 1, "country": country or _store_country()})
-    with urllib.request.urlopen("https://itunes.apple.com/search?" + params, timeout=8) as r:
-        results = json.load(r).get("results", [])
-    return results[0] if results else None
+    params = urllib.parse.urlencode({"term": term, "country": country, **dict(filters)})
+    with urllib.request.urlopen("https://itunes.apple.com/search?" + params, timeout=8) as response:
+        return tuple(row for row in json.load(response).get("results", []) if row.get("kind", "song") == "song")
 
 
-def _press_selected_play(timeout: float = 7.0) -> bool:
-    """On a Music album page opened for one song, that song's row is selected and has its own
-    Play button: find it through the Accessibility tree and press it."""
+def catalog_lookup(query: str, country: str = "") -> dict | None:
+    """Find a song in the Apple Music catalog (Apple's public search, no account needed).
+
+    Apple's song search sometimes leaves a hit out (it may list only covers, remixes or the video), so the
+    broader music search is tried too. Among songs with exactly the asked-for title, the artist with the
+    most versions of it wins: that is almost always the original, not a cover."""
+    country = country or _store_country()
+    title, artist = _song_parts(query)
+    searches = [
+        (query, {"entity": "song", "limit": 10}),
+        (title if artist else query, {"media": "music", "limit": 40 if artist else 25}),
+    ]
+    matches: dict[str, dict] = {}
+    fallback = None
+    for term, extra in searches:
+        songs = _search_catalog(country, term.casefold(), tuple(extra.items()), int(time.monotonic() // 300))
+        exact = [x for x in songs if str(x.get("trackName", "")).strip().casefold() == title.casefold()]
+        if artist:
+            for song in exact:
+                candidate = str(song.get("artistName", "")).strip().casefold()
+                if candidate == artist.casefold():
+                    return song
+                if candidate:
+                    matches.setdefault(candidate, song)
+            continue
+        if exact:
+            top = Counter(x.get("artistName", "") for x in exact).most_common(1)[0][0]
+            return next(x for x in exact if x.get("artistName", "") == top)
+        fallback = fallback or (songs[0] if songs else None)
+    if artist:
+        closest = _closest_artist(artist, set(matches))
+        return matches.get(closest) if closest else None
+    return fallback
+
+
+def _press_selected_play(timeout: float = 7.0, title: str = "") -> bool:
+    """On a Music album page opened for one song, that song's row has its own Play button: find the
+    row (by the song's title, or the selected row) through the Accessibility tree and press it.
+
+    Newer Music versions highlight the row without reporting it as selected, so the title is tried
+    first. Each element costs one batched Accessibility call, and lists are walked through their
+    visible rows first (Music scrolls the song into view): the AutoPlay queue alone holds hundreds."""
     import time as _t
 
     from onyx.tools.ui import _AS, _app_pid, _attr, is_trusted
@@ -88,33 +195,86 @@ def _press_selected_play(timeout: float = 7.0) -> bool:
     AS = _AS()
     pid, _ = _app_pid("Music")
     root = AS.AXUIElementCreateApplication(pid)
-    end = _t.time() + timeout
-    while _t.time() < end:
-        win = _attr(root, "AXFocusedWindow") or ((_attr(root, "AXWindows") or [None])[0])
-        stack = [(win, 0)] if win is not None else []
-        seen = 0
-        while stack and seen < 6000:
-            el, depth = stack.pop()
+    want = title.strip().lower()
+    names = ["AXRole", "AXChildren", "AXVisibleChildren", "AXValue", "AXDescription", "AXSelected", "AXIdentifier"]
+    AS.AXUIElementSetMessagingTimeout(root, 0.3)
+
+    def info(el):
+        err, v = AS.AXUIElementCopyMultipleAttributeValues(el, names, 0, None)
+        if err != 0 or not v:
+            return None, [], [], None, None, False, ""
+        role, kids, vis, val, desc, sel, identifier = v
+        seq = lambda x: list(x) if x is not None and not isinstance(x, (str, bytes)) and hasattr(x, "__iter__") else []
+        return (role if isinstance(role, str) else None, seq(kids), seq(vis),
+                val if isinstance(val, str) else None, desc if isinstance(desc, str) else None, sel is True,
+                identifier if isinstance(identifier, str) else "")
+
+    def track_table(win):
+        # The album table is close to the window root. Avoid descending into the Up Next queue.
+        pending = deque([(win, 0)])
+        while pending:
+            elem, depth = pending.popleft()
+            role, kids, vis, _, _, _, identifier = info(elem)
+            if identifier == "trackTable":
+                return elem
+            if depth < 5 and role not in ("AXTable", "AXOutline", "AXRow"):
+                pending.extend((child, depth + 1) for child in (vis or kids))
+        return None
+
+    def search(win, visible_only: bool, limit: int) -> bool | None:
+        stack, seen = [win], 0
+        while stack and seen < limit and _t.monotonic() < end:
+            el = stack.pop()
             seen += 1
-            if _attr(el, "AXRole") == "AXRow" and _attr(el, "AXSelected"):
-                inner = [(c, 0) for c in (_attr(el, "AXChildren") or [])]
+            role, kids, vis, _, _, sel, _ = info(el)
+            if role == "AXRow":
+                play, named, inner = None, False, [(c, 0) for c in kids]
                 while inner:
                     c, d = inner.pop()
-                    if _attr(c, "AXRole") == "AXButton" and str(_attr(c, "AXDescription") or "").lower() == "play":
-                        return AS.AXUIElementPerformAction(c, "AXPress") == 0
+                    r, ck, _, val, desc, _, _ = info(c)
+                    if r == "AXButton" and (desc or "").lower() == "play":
+                        play = c
+                    elif want and r == "AXStaticText" and (val or "").replace("\ufffc", "").strip().lower() == want:
+                        named = True
                     if d < 3:
-                        inner.extend((k, d + 1) for k in (_attr(c, "AXChildren") or []))
-            if depth < 30:
-                stack.extend((k, depth + 1) for k in (_attr(el, "AXChildren") or []))
-        _t.sleep(0.4)
+                        inner.extend((k, d + 1) for k in ck)
+                if play is not None and (named if want else sel):
+                    # Music often starts playing before it answers the press, and then reports
+                    # "cannot complete" (-25204) once the wait runs out: count that as pressed.
+                    AS.AXUIElementSetMessagingTimeout(play, 0.35)
+                    return AS.AXUIElementPerformAction(play, "AXPress") in (0, -25204)
+                continue
+            stack.extend(reversed(vis if visible_only and vis else kids))
+        return None
+
+    end = _t.monotonic() + timeout
+    while _t.monotonic() < end:
+        win = _attr(root, "AXFocusedWindow") or ((_attr(root, "AXWindows") or [None])[0])
+        if win is not None:
+            table = track_table(win)
+            for visible_only in (True, False):
+                hit = search(table if table is not None else win, visible_only, 300 if table is not None else 160)
+                if hit is not None:
+                    return hit
+        _t.sleep(0.15)
     return False
 
 
-def _now_playing_name() -> str:
+def _wait_for_track(name: str, artist: str) -> bool:
     try:
-        return applescript('tell application "Music" to if player state is playing then return name of current track', timeout=5)
-    except Exception:
-        return ""
+        return applescript(f'''tell application "Music"
+            repeat 20 times
+                if player state is playing and (exists current track) then
+                    if name of current track is {q(name)} then
+                        if {q(artist)} is "" or artist of current track is {q(artist)} then return true
+                    end if
+                end if
+                delay 0.15
+            end repeat
+            return false
+        end tell''', timeout=5) == "true"
+    except MacError:
+        return False
 
 
 @tool(Risk.CHANGE, hidden=True)
@@ -124,9 +284,12 @@ def play_song(query: str) -> str:
     Args:
         query: The song, optionally with the artist.
     """
-    import subprocess
-    import time as _t
-
+    try:
+        current = _resume_current_track(query)
+        if current:
+            return f"Playing {current} in Apple Music."
+    except MacError:
+        pass
     try:
         got = _library_play(query)
         if got:
@@ -136,13 +299,39 @@ def play_song(query: str) -> str:
     hit = catalog_lookup(query)
     if not hit:
         raise MacError(f"I couldn't find {query} on Apple Music.")
-    name, artist = hit.get("trackName", query), hit.get("artistName", "")
+    return _play_catalog_track(hit)
+
+
+def _play_catalog_track(hit: dict) -> str:
+    import subprocess
+
+    name, artist = hit["trackName"], hit.get("artistName", "")
     url = str(hit.get("trackViewUrl", "")).split("&uo=")[0].replace("https://", "music://")
     subprocess.run(["open", url], check=True, capture_output=True, timeout=15)
-    if _press_selected_play():
-        for _ in range(12):  # confirm it really started
-            if name.lower().split(" (")[0][:12] in _now_playing_name().lower():
-                return f"Playing {name} by {artist} in Apple Music."
-            _t.sleep(0.25)
-        return f"Playing {name} by {artist} in Apple Music."
+    for timeout in (7.0, 2.0):
+        # Music sometimes exposes the row just before it can accept a Play action.
+        if _press_selected_play(timeout=timeout, title=name) and _wait_for_track(name, artist):
+            return f"Playing {name} by {artist} in Apple Music."
     return f"I opened {name} by {artist} in Apple Music; press play to start it."
+
+
+@tool(Risk.CHANGE, hidden=True)
+def play_another_by_artist() -> str:
+    """Play a different song by the artist of the current Apple Music track."""
+    if find_running("Music") is None:
+        raise MacError("Play a song in Apple Music first so I know which artist you mean.")
+    current = applescript('''tell application "Music"
+        if not (exists current track) then return ""
+        return (name of current track) & linefeed & (artist of current track)
+    end tell''', timeout=3)
+    title, _, artist = current.partition("\n")
+    if not artist:
+        raise MacError("I couldn't identify the artist of the current Apple Music track.")
+    filters = (("entity", "song"), ("attribute", "artistTerm"), ("limit", 25))
+    songs = _search_catalog(_store_country(), artist.casefold(), filters, int(time.monotonic() // 300))
+    for song in songs:
+        name = song.get("trackName", "")
+        if (name and name.casefold() != title.casefold() and song.get("trackViewUrl")
+                and song.get("artistName", "").casefold() == artist.casefold()):
+            return _play_catalog_track(song)
+    raise MacError(f"I couldn't find another song by {artist} on Apple Music.")

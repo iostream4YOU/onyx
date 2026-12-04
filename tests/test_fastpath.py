@@ -88,8 +88,67 @@ def test_sequences_keep_their_order():
     assert steps("type hello world") is None  # typing only by voice: a typed request would land in ONYX itself
 
 
+def test_explicit_notes_command_preserves_the_literal_body():
+    body = "Hi everyone. Call U2, and then check in now!"
+    assert steps("Open Notes and write a note that says, " + body, voice=True) == [
+        ("write_note", {"text": body})]
+
+
+def test_play_song_resumes_matching_current_track_without_searching(monkeypatch):
+    from onyx.tools import media
+
+    monkeypatch.setattr(media, "_resume_current_track", lambda query: "Blinding Lights by The Weeknd")
+    monkeypatch.setattr(media, "_library_play", lambda query: pytest.fail("already loaded"))
+    assert media.play_song("Blinding Lights") == "Playing Blinding Lights by The Weeknd in Apple Music."
+
+
+def test_music_catalog_respects_explicit_artist(monkeypatch):
+    import io
+    import json
+
+    from onyx.tools import media
+
+    results = [{"trackName": "Flashing Lights", "artistName": artist}
+               for artist in ("Cover Artist", "Cover Artist", "Kanye West")]
+    monkeypatch.setattr("urllib.request.urlopen", lambda *args, **kwargs: io.StringIO(json.dumps({"results": results})))
+    assert media.catalog_lookup("Flashing Lights by Kanye West", "us")["artistName"] == "Kanye West"
+    assert media.catalog_lookup("Flashing Lights by Unknown Artist", "us") is None
+
+
+def test_catalog_uses_the_song_title_to_resolve_shortlisted_artists(monkeypatch):
+    import io
+    import json
+    from urllib.parse import parse_qs, urlsplit
+
+    from onyx.tools import media
+
+    songs = [{"trackName": title, "artistName": artist} for title, artist in (
+        ("Heartless", "Kanye West"), ("Heartless", "The Weeknd"), ("Other Song", "The Weakened"),
+        ("Shared Title", "John Smith"), ("Shared Title", "Joan Smith"),
+    )]
+
+    def lookup(url, timeout):
+        term = parse_qs(urlsplit(url).query)["term"][0]
+        return io.StringIO(json.dumps({"results": songs if " by " not in term else []}))
+
+    monkeypatch.setattr("urllib.request.urlopen", lookup)
+    for spelling in ("the Weekend", "Week End", "the Weakened"):
+        assert media.catalog_lookup(f"Heartless by {spelling}", "us")["artistName"] == "The Weeknd"
+    assert media.catalog_lookup("Heartless by Kanye West", "us")["artistName"] == "Kanye West"
+    assert media.catalog_lookup("Shared Title by Jon Smith", "us") is None
+
+
+def test_song_followups_and_spoken_artist_correction():
+    assert steps("Play another song by him.") == [("play_another_by_artist", {})]
+    assert steps("Play Heartless by Kanye West, actually, by The Weeknd on Apple Music.") == [
+        ("play_song", {"query": "Heartless by The Weeknd"})]
+    correction = fastpath.parse("I meant The Weeknd.", context={"music_query": "Heartless by the Weakened"})
+    assert correction.steps[0].args == {"query": "Heartless by The Weeknd"}
+    assert fastpath.parse("I meant The Weeknd.") is None
+
+
 @pytest.mark.parametrize("text", [
-    "open the file I downloaded yesterday", "search for that error", "what's on my screen", "write an email to sam",
+    "open the file I downloaded yesterday", "search for that error", "what is happening on my screen", "write an email to sam",
     "summarize this page", "find my resume", "who is the president", "open zzzyzzx", "tell me a joke",
     "search tom and jerry and open it in safari later",
 ])
@@ -216,6 +275,18 @@ def test_follow_ups_use_what_was_adjusted_last(monkeypatch):
     assert fastpath.parse("max it out").steps[0].tool == "set_volume"  # no context: "it" is the volume
 
 
+def test_a_bit_more_after_an_exact_level(monkeypatch):
+    monkeypatch.setattr("onyx.tools.display.brightness", lambda: 40)
+    p = fastpath.parse("set brightness to 40")
+    ctx = {"setting": p.context["setting"], "steps": p.context.get("steps")}  # what the server keeps
+    assert ctx == {"setting": "brightness", "steps": None}
+    assert fastpath.parse("a bit more.", context=ctx).steps[0].prepare({}) == {"level": round(40 + 100 / 16)}
+    assert fastpath.parse("A bit more than that.", context=ctx).steps[0].prepare({}) == {"level": 46}
+    assert fastpath.parse("A little less than that.", context=ctx).steps[0].prepare({}) == {"level": 34}
+    assert fastpath.parse("A bit more than that.") is None
+    assert fastpath.parse("less", context=ctx).steps[0].prepare({}) == {"level": round(40 - 100 / 16)}
+
+
 @pytest.mark.parametrize("text,args", [
     ("play Blinding Lights on Apple Music", {"query": "Blinding Lights"}),
     ("play kesariya by arijit singh", {"query": "kesariya by arijit singh"}),
@@ -237,6 +308,16 @@ def test_play_a_song(text, args, monkeypatch):
 ])
 def test_alarms_and_now_playing(text, tool, args):
     assert steps(text) == [(tool, args)]
+
+
+def test_bare_stop_means_the_alarm_only_while_one_rings(monkeypatch):
+    from onyx.tools.alarms import ALARMS
+
+    monkeypatch.setattr(ALARMS, "ringing", None)
+    assert steps("stop") == [("control_music", {"action": "pause"})]
+    monkeypatch.setattr(ALARMS, "ringing", "a1")
+    for text in ("stop", "okay stop", "turn it off"):
+        assert fastpath.parse(text).steps[0].label == "alarm"
 
 
 def test_play_it_and_first_video_are_not_songs():

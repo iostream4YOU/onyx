@@ -197,10 +197,10 @@ final class OnyxModel: ObservableObject {
             if pttMode == "command" { return .listening }
             if Date() < resultUntil && !resultText.isEmpty { return .result }
             switch state {
-            case "listening", "transcribing": return .listening
+            case "listening": return .listening
             case "dictating": return .dictating
             case "working": return .working
-            case "thinking", "reading": return .thinking
+            case "transcribing", "thinking", "reading": return .thinking
             case "speaking": return resultText.isEmpty ? .thinking : .result
             default: break
             }
@@ -366,7 +366,12 @@ final class OnyxModel: ObservableObject {
             }
             // Starts the mic if needed (a running one, echo-cancelled or not, is reused).
             self.startAudio(echoCancel: false) { [weak self] ok in
-                if ok { begin() } else { self?.pttMode = nil; self?.refresh() }
+                guard let self else { return }
+                if ok && self.pttMode == nil && !self.handsFree {
+                    // The user released the key while the device was still starting.
+                    self.audio.stop()
+                    self.backend?.send(["type": "audio_stopped"])
+                } else if ok { begin() } else { self.pttMode = nil; self.refresh() }
             }
         }
         pttStartWork = w
@@ -623,6 +628,11 @@ final class OnyxModel: ObservableObject {
             audio.stop()
             startAudio { [weak self] _ in self?.backend?.send(["type": "listen"]) }
         case "mic_off":  // the conversation you started is over: release the microphone
+            if str("source") == "ptt" && pttMode != nil && audio.running {
+                // A new press arrived before the previous release was acknowledged.
+                backend?.send(["type": "audio_ready", "aec": audio.echoCancelling])
+                break
+            }
             audio.stop()
             meter.mic = Array(repeating: 0, count: meter.mic.count)
             meter.out = Array(repeating: 0, count: meter.out.count)

@@ -75,3 +75,18 @@ def test_selection_is_read_before_the_model_starts():
         "search what I selected on google")
     assert [c.name for c in r.calls] == ["get_selected_text", "search_web"]
     assert any("Kokoro TTS" in m["content"] for m in llm.calls[0] if m["role"] == "tool")
+
+
+def test_current_screen_question_reads_front_window_before_answer():
+    llm = ScriptedLLM(["The exception is a ValueError."])
+    r = Agent(llm, load_all(), mocks={"look_at_screen": lambda scope: "ValueError: invalid input"}).run(
+        "What exception is on screen and what caused it.")
+    assert [(c.name, c.args, c.ok) for c in r.calls] == [("look_at_screen", {"scope": "front window"}, True)]
+    assert any("ValueError: invalid input" in m["content"] for m in llm.calls[0] if m["role"] == "tool")
+
+
+def test_screen_history_and_general_questions_do_not_prefetch_current_screen():
+    for request in ("What was on my screen earlier?", "What is screen resolution?", "Don't look at my screen.",
+                    "What was happening on my screen?", "Remind me to look at my screen later"):
+        result = Agent(ScriptedLLM(["Answer."]), load_all(), mocks={"look_at_screen": lambda scope: "live"}).run(request)
+        assert not result.calls
