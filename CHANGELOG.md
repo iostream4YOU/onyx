@@ -1,5 +1,45 @@
 # Changelog
 
+## 1.1.0 (2026-12-07)
+
+Connectors, a Hub window, and dictation that writes the way you do.
+
+### Connectors (ONYX → Apps, each can be switched off)
+- **Gmail:** "any new emails?", search, read, reply in the same thread, draft, send and archive, through your own
+  Google sign-in (the `gws` CLI). Spoken subjects work: "send a mail to alex@example.com with subject Sunday plan
+  saying we meet at 6". Without a Google sign-in, emails open in Gmail in your browser instead.
+- **Apple Music:** play playlists by name, shuffle, repeat, skip ahead or back, and favourite the current song.
+  Catalog matching ignores featured artists, so "Starboy by The Weeknd" finds "Starboy (feat. Daft Punk)".
+- **Maps:** directions ("route from Pune to Mumbai airport", "how do I get to the mall by metro"), places nearby
+  ("find coffee near me") and showing a place, in Apple Maps or Google Maps. All instant, no model.
+- **WhatsApp:** "Text Mom, I'm on my way" or "WhatsApp Rahul saying running late" sends in the background through
+  WhatsApp's own Send Message intent, with no WhatsApp window. One-time setup: `python -m onyx.mac.shortcuts` adds
+  a small "ONYX WhatsApp" shortcut. Without it, ONYX opens the chat, presses Send and confirms the message went.
+  Contact names are looked up in Contacts, and local numbers get your region's country code.
+
+### The notch
+- Emails and WhatsApp messages open in an editable card (To, Subject, Body) before anything is sent. Press Send,
+  ⌘↩, or say "send it".
+- A music card with the album art (including streaming tracks), a live progress bar and a favourite star.
+- App icons in the tool chips while ONYX works, and Music now hides itself again after starting a song.
+
+### The Hub (menu bar → Open Hub…, the window button in the panel, or `onyx://hub`)
+- **Home:** your requests, the share answered instantly, words dictated and the model's median answer time.
+- **History:** everything ONYX did and everything you dictated, searchable, with copy and "ask again".
+- **Dictation, Agent, Apps, Settings:** polish level, writing styles, dictionary, replacements, voice and screen
+  switches, your name, connected apps, shortcuts and Open at Login.
+
+### Dictation
+- Three polish levels: None (your words), Light (fillers out, punctuation in) and Polished (the local model tidies
+  grammar, falling back to Light if it isn't loaded).
+- A writing style per kind of app (personal chats, work chats, email, everything else), including Gmail in your
+  browser, plus a dictionary of spellings and spoken replacements ("my portfolio link" → your URL).
+
+### Fixes
+- Accurate OCR that fails at the system level falls back to fast OCR and stops retrying for a day.
+- "Alarm in ten seconds" and "at seven am" set an alarm, not a timer; a bare "stop" stops a ringing alarm.
+- Tests no longer read or write your real `~/.onyx`.
+
 ## 1.0.0 (2026-11-29)
 
 The first release: a private AI assistant that lives in the MacBook notch and runs entirely on the Mac.

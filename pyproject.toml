@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "onyx"
-version = "1.0.0"
+version = "1.1.0"
 description = "A private, on-device voice agent for macOS. Local LLM, local speech, real Mac actions, with a safety layer and undo."
 readme = "README.md"
 requires-python = ">=3.11"

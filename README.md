@@ -39,6 +39,9 @@ leaves it, and there's no account, subscription or server.
   (it starts loading while you're still talking) and unloads when idle.
 - **Safe and undoable.** Risky actions ask first, text from files and web pages can't take control, and changes
   can be undone, even after a restart.
+- **Connected apps.** Read and send Gmail, play playlists in Apple Music, get directions in Maps, and send WhatsApp
+  messages in the background. Every email and message opens in an editable card first and goes only when you say so.
+- **A Hub window.** Your history, stats, dictation styles, connected apps and settings in one place.
 - **It can learn.** Teach it a task by doing it once, or let it fine-tune itself on your Mac, adopting the result
   only if it scores better on tasks it never trained on.
 
@@ -68,7 +71,19 @@ talk, **Accessibility** and **Input Monitoring** for the hold-to-talk keys and d
 "what's on my screen?", and Calendars, Reminders or Automation when you first use those.
 
 **Start and quit.** Open `Onyx.app`, or turn on **Open at Login** in the menu bar icon. Quit from that menu (it also
-has Open ONYX, Talk, Speak Replies, Listen for "Onyx", See My Screen Live and Undo), or run `open onyx://quit`.
+has Open ONYX, Open Hub…, Talk, Speak Replies, Listen for "Onyx", See My Screen Live and Undo), or run `open onyx://quit`.
+
+**Optional: connect Gmail and WhatsApp.** Apple Music and Maps work out of the box. The other two need a one-time
+setup, and they're the only parts of ONYX that send anything off your Mac, and only when you approve a message.
+- **WhatsApp:** with the WhatsApp app installed, run `.venv/bin/python -m onyx.mac.shortcuts` and click **Add
+  Shortcut**. ONYX then sends through WhatsApp's own Send Message action in the background, with no WhatsApp window.
+  Without the shortcut it opens the chat and presses Send for you.
+- **Gmail:** run `brew install googleworkspace-cli`, put a Google Cloud OAuth client for a desktop app (with the Gmail
+  API enabled) at `~/.config/gws/client_secret.json`, then run `gws auth login`. ONYX talks to Gmail with your own
+  sign-in. Without it, emails open as drafts in Gmail in your browser.
+
+Open the **Hub** from the menu bar icon to see your history and stats, choose dictation styles, and switch any
+connected app off.
 
 ## What you can say
 
@@ -84,6 +99,10 @@ you're in. Turn on **Listen for "Onyx"** in the menu to use the wake word instea
 | set an alarm for 7 am · snooze · set a timer for 10 minutes | remember that my sister's name is Priya |
 | remind me tomorrow at 9 to pay rent · turn on dark mode | open Notes and type buy milk and call mom |
 | open my downloads folder · open a new Google Doc · what time is it? | move the newest PDF in Downloads to Documents · undo that |
+| any new emails? · send a mail to alex@example.com with subject Sunday saying we meet at 6 | |
+| play my favourites playlist · shuffle on · I love this song | |
+| route from Pune to Mumbai airport · find coffee near me | |
+| text Mom, I'm on my way · WhatsApp Rahul saying running late | |
 
 Ask for a browser you don't have ("open Chrome and search…") and ONYX uses your preferred one instead (the
 `browser` setting, or your default browser) and says so.
@@ -408,7 +427,7 @@ Environment variables: `ONYX_MODEL`, `ONYX_ASR_MODEL`, `ONYX_VOICE`, `ONYX_HOME_
 
 ## Roadmap
 
-ONYX 1.0 is the foundation: a fast, private agent with a face. Ideas for what comes next, roughly in order:
+ONYX 1.1 added connectors (Gmail, Apple Music, Maps, WhatsApp) and the Hub window. ONYX 1.0 is the foundation: a fast, private agent with a face. Ideas for what comes next, roughly in order:
 
 **Smarter**
 - A bigger brain on bigger Macs: pick the model by memory (Qwen3-8B on 16 GB, a 1.7B on 8 GB for speed)
@@ -420,9 +439,9 @@ ONYX 1.0 is the foundation: a fast, private agent with a face. Ideas for what co
 **More useful**
 - A clipboard shelf and a file shelf in the notch, quick controls (Wi-Fi, Bluetooth, Focus), pinned apps
 - Native Clock-app alarms and Calendar invites, Mail and Messages summaries (always with approval to send)
-- Spotify and YouTube Music playback, and playing playlists and albums by name
-- Shortcuts integration both ways: ONYX can run your Shortcuts, and Shortcuts can ask ONYX
-- A settings window: hotkeys, voice, eye colour, privacy controls
+- Spotify and YouTube Music playback, and playing albums by name
+- Shortcuts integration both ways: ONYX can run any of your Shortcuts (it already uses one for WhatsApp), and Shortcuts can ask ONYX
+- More Hub settings: custom hotkeys, voice choice, eye colour
 
 **Easier to get**
 - A signed and notarized download with the engine bundled, so no terminal is needed

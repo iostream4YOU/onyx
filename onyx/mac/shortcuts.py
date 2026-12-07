@@ -103,3 +103,14 @@ def run(name: str, payload: dict, timeout: float = 30) -> str:
     if p.returncode != 0:
         raise RuntimeError((p.stderr or p.stdout).strip() or f"The {name} shortcut failed.")
     return p.stdout.strip()
+
+
+if __name__ == "__main__":  # python -m onyx.mac.shortcuts: build the WhatsApp shortcut and open it to add
+    import sys
+
+    if installed(WHATSAPP_SHORTCUT):
+        print(f'"{WHATSAPP_SHORTCUT}" is already in Shortcuts.')
+        sys.exit(0)
+    path = build_whatsapp_shortcut(Path.home() / ".onyx" / "shortcuts")
+    subprocess.run(["open", str(path)], check=False)
+    print(f'Opened {path.name}. Click "Add Shortcut" in Shortcuts, and ONYX will send WhatsApp messages without opening WhatsApp.')
