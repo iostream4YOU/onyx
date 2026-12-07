@@ -49,6 +49,49 @@ struct ConfirmRequest: Identifiable {
     let id: String
     let what: String
     let why: String
+    var tool = ""
+    var composer = ""                   // mail | whatsapp: show an editable composer, not Allow/Deny
+    var args: [String: String] = [:]
+}
+
+/// One line on the Hub's History page: a request ONYX handled, or something you dictated.
+struct HubRow: Identifiable, Equatable {
+    let id = UUID()
+    var ts: Date
+    var kind: String        // agent | dictation
+    var request: String
+    var answer: String
+    var ms: Int
+    var fast: Bool
+    var ok: Bool
+    var tools: [String]
+    var app: String
+}
+
+struct Replacement: Identifiable, Equatable {
+    let id = UUID()
+    var from: String
+    var to: String
+}
+
+/// How dictation writes: polish level, a style per kind of app, your spellings and shortcuts.
+struct DictationProfile: Equatable {
+    var polish = "light"
+    var styles: [String: String] = ["personal": "casual", "work": "formal", "email": "formal", "other": "formal"]
+    var dictionary: [String] = []
+    var replacements: [Replacement] = []
+}
+
+/// A connector on the Apps page (Gmail, Apple Music, Maps, WhatsApp).
+struct ConnectorInfo: Identifiable, Equatable {
+    let id: String
+    var name: String
+    var blurb: String
+    var symbol: String
+    var app: String
+    var enabled: Bool
+    var state: String   // ready | limited
+    var detail: String
 }
 
 /// Everything the notch UI shows. Updated from engine events on the main thread.
@@ -105,6 +148,17 @@ final class OnyxModel: ObservableObject {
     @Published var track: Track?        // what Apple Music / Spotify is playing
     @Published var artwork: NSImage?
     @Published var artTint: Color = Color(red: 1, green: 0.35, blue: 0.55)
+    @Published var connectors: [ConnectorInfo] = []
+    // The Hub window
+    @Published var hubStats: [String: Int] = [:]
+    @Published var hubHistory: [HubRow] = []
+    @Published var dictation = DictationProfile()
+    @Published var userName = ""
+    @Published var mapsApp = "Apple Maps"
+    @Published var browserName = "Brave Browser"
+    var openHub: (() -> Void)?
+    @Published var activeTool = ""      // the tool running now, for its app's icon in the island
+    private var musicPeekUntil = Date.distantPast  // after "play X", show the music card instead of a caption
     var nowPlaying: NowPlaying?
     private var resultUntil = Date.distantPast
     private var islandWork: DispatchWorkItem?
@@ -155,7 +209,7 @@ final class OnyxModel: ObservableObject {
         case .peek: return CGSize(width: nw + 34, height: nh + Self.chin + 6)
         case .timer: return CGSize(width: nw + 156, height: nh)
         case .music: return CGSize(width: nw + 112, height: nh)
-        case .musicCard: return CGSize(width: max(nw + 230, 440), height: nh + 72)
+        case .musicCard: return CGSize(width: max(nw + 270, 480), height: nh + 90)
         case .listening, .dictating, .working, .thinking:
             return CGSize(width: max(nw + 210, 430), height: nh + Self.rowHeight)
         case .result:
@@ -163,7 +217,12 @@ final class OnyxModel: ObservableObject {
             let textW = (resultText as NSString).size(withAttributes: [.font: font]).width
             let w = min(470, max(nw + 170, textW + 2 * Self.ear + 50))
             return CGSize(width: w, height: nh + 16 + CGFloat(resultLines(width: w)) * 18 + 10)
-        case .confirm: return CGSize(width: max(nw + 260, 480), height: nh + 104)
+        case .confirm:
+            switch confirm?.composer ?? "" {
+            case "mail" where confirm?.args["message_id"] == nil: return CGSize(width: max(nw + 330, 540), height: nh + 252)
+            case "mail", "whatsapp": return CGSize(width: max(nw + 300, 510), height: nh + 150)
+            default: return CGSize(width: max(nw + 260, 480), height: nh + 104)
+            }
         case .alarm: return CGSize(width: max(nw + 240, 460), height: nh + 96)
         case .expanded: return Self.expandedSize
         }
@@ -195,6 +254,7 @@ final class OnyxModel: ObservableObject {
             if confirm != nil { return .confirm }
             if pttMode == "dictate" { return .dictating }
             if pttMode == "command" { return .listening }
+            if Date() < musicPeekUntil, track != nil { return .musicCard }
             if Date() < resultUntil && !resultText.isEmpty { return .result }
             switch state {
             case "listening": return .listening
@@ -456,10 +516,52 @@ final class OnyxModel: ObservableObject {
         gaze.react(snooze ? .sleepy : .happy, for: 1.2)
     }
 
-    func reply(_ approve: Bool) {
+    func reply(_ approve: Bool, edits: [String: String]? = nil) {
         guard let c = confirm else { return }
-        backend?.send(["type": "confirm_reply", "id": c.id, "approve": approve])
+        var msg: [String: Any] = ["type": "confirm_reply", "id": c.id, "approve": approve]
+        if approve, let edits, edits != c.args { msg["args"] = edits }
+        backend?.send(msg)
         confirm = nil
+    }
+
+    func loadConnectors() { backend?.send(["type": "connectors"]) }
+
+    func loadHub() { backend?.send(["type": "hub"]) }
+
+    func setDictation(_ key: String, _ value: Any) {
+        backend?.send(["type": "set_dictation", "key": key, "value": value])
+    }
+
+    func saveDictation() {
+        setDictation("dictionary", dictation.dictionary)
+        setDictation("replacements", dictation.replacements.map { ["from": $0.from, "to": $0.to] })
+    }
+
+    func setPref(_ key: String, _ value: String) { backend?.send(["type": "set_pref", "key": key, "value": value]) }
+
+    func setConnector(_ id: String, _ on: Bool) {
+        if let i = connectors.firstIndex(where: { $0.id == id }) { connectors[i].enabled = on }
+        backend?.send(["type": "set_connector", "id": id, "value": on])
+    }
+
+    static let musicTools: Set<String> = ["play_song", "play_playlist", "play_another_by_artist", "favorite_song"]
+
+    /// The app a tool works in, for its icon in the island and in tool chips. nil: no app icon.
+    static func appPath(for tool: String) -> String? {
+        switch tool {
+        case "play_song", "play_playlist", "play_another_by_artist", "favorite_song", "control_music", "now_playing",
+             "music_shuffle", "music_repeat", "music_seek":
+            return "/System/Applications/Music.app"
+        case "get_directions", "search_nearby", "show_on_map": return "/System/Applications/Maps.app"
+        case "send_text_message": return "/Applications/WhatsApp.app"
+        case "whatsapp_send", "whatsapp_draft":
+            return FileManager.default.fileExists(atPath: "/Applications/WhatsApp.app") ? "/Applications/WhatsApp.app" : nil
+        case "find_contact": return "/System/Applications/Contacts.app"
+        case "write_note": return "/System/Applications/Notes.app"
+        case "create_reminder", "list_reminders": return "/System/Applications/Reminders.app"
+        case "create_event", "list_events": return "/System/Applications/Calendar.app"
+        default: return nil
+        }
     }
 
     func setToggle(_ key: String, _ value: Bool) {
@@ -473,6 +575,35 @@ final class OnyxModel: ObservableObject {
             if !pending.contains(where: { $0.path == url.path }) { pending.append(Attachment(path: url.path)) }
         }
         if !urls.isEmpty { expand(focus: true) }
+    }
+
+    private var selectingRegion = false
+
+    func selectRegion() {
+        guard !selectingRegion, confirm == nil else { return }
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("Screen selection-\(UUID().uuidString).png")
+        let capture = Process()
+        capture.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
+        capture.arguments = ["-i", "-s", "-x", file.path]
+        selectingRegion = true
+        collapse()
+        capture.terminationHandler = { [weak self] task in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.selectingRegion = false
+                if task.terminationStatus == 0 && FileManager.default.fileExists(atPath: file.path) {
+                    self.attach([file])
+                } else {
+                    self.expand(focus: true)
+                    self.footnote = "No screen region captured."
+                }
+            }
+        }
+        do { try capture.run() } catch {
+            selectingRegion = false
+            expand(focus: true)
+            footnote = error.localizedDescription
+        }
     }
 
     func choose() {
@@ -588,6 +719,7 @@ final class OnyxModel: ObservableObject {
                     let s = "\(v)"; return s.isEmpty ? nil : String(s.prefix(28))
                 }.joined(separator: ", ")
                 mutateCurrent { $0.tools.append(ToolChip(name: name, detail: args, risk: e["risk"] as? Int ?? 0, phase: "running")) }
+                activeTool = name
                 if state != "working" { status = Self.describe(tool: name, args: e["args"] as? [String: Any] ?? [:]) }
             } else {
                 mutateCurrent { turn in
@@ -599,7 +731,10 @@ final class OnyxModel: ObservableObject {
                 }
             }
         case "confirm":
-            confirm = ConfirmRequest(id: str("id"), what: str("what"), why: str("why"))  // shown in the island
+            var args: [String: String] = [:]
+            for (k, v) in e["args"] as? [String: Any] ?? [:] { args[k] = "\(v)" }
+            confirm = ConfirmRequest(id: str("id"), what: str("what"), why: str("why"),
+                                     tool: str("tool"), composer: str("composer"), args: args)  // shown in the island
         case "confirm_done":
             if confirm?.id == str("id") { confirm = nil }
         case "answer":
@@ -613,7 +748,18 @@ final class OnyxModel: ObservableObject {
                 else if ms > 0 { $0.footnote = String(format: "%.1fs · %d step%@", Double(ms) / 1000, steps, steps == 1 ? "" : "s") }
             }
             let badge = fast ? "⚡ \(max(1, ms)) ms" : (ms > 0 ? String(format: "%.1f s", Double(ms) / 1000) : "")
-            showResult(Self.plain(str("text")), ok: e["ok"] as? Bool ?? true, badge: badge)
+            let played = current?.tools.contains { Self.musicTools.contains($0.name) && $0.phase == "ok" } ?? false
+            activeTool = ""
+            if played && (e["ok"] as? Bool ?? true) && str("text").hasPrefix("Playing") {
+                // Like a phone's Now Playing: the song's own card, tinted from its artwork, says it better than a caption.
+                resultText = Self.plain(str("text")); resultUntil = .distantPast
+                musicPeekUntil = Date().addingTimeInterval(6)
+                successTick += 1; gaze.react(.happy, for: 1.2)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in self?.refresh() }  // the new track's details
+                scheduleRefresh(after: 6.05)
+            } else {
+                showResult(Self.plain(str("text")), ok: e["ok"] as? Bool ?? true, badge: badge)
+            }
         case "cancelled":
             mutateCurrent { $0.status = "stopped"; if $0.answer.isEmpty { $0.answer = "" } }
         case "barge_in":
@@ -645,6 +791,33 @@ final class OnyxModel: ObservableObject {
             learning = e["learning"] as? Bool ?? learning
         case "teach":
             teachSteps = e["steps"] as? Int ?? teachSteps
+        case "hub":
+            hubStats = (e["stats"] as? [String: Any] ?? [:]).compactMapValues { ($0 as? NSNumber)?.intValue }
+            hubHistory = (e["history"] as? [[String: Any]] ?? []).map { r in
+                HubRow(ts: Date(timeIntervalSince1970: (r["ts"] as? NSNumber)?.doubleValue ?? 0),
+                       kind: r["kind"] as? String ?? "agent", request: r["request"] as? String ?? "",
+                       answer: r["answer"] as? String ?? "", ms: (r["ms"] as? NSNumber)?.intValue ?? 0,
+                       fast: r["fast"] as? Bool ?? false, ok: r["ok"] as? Bool ?? true,
+                       tools: r["tools"] as? [String] ?? [], app: r["app"] as? String ?? "")
+            }
+            if let d = e["dictation"] as? [String: Any] {
+                var p = DictationProfile()
+                p.polish = d["polish"] as? String ?? "light"
+                p.styles = d["styles"] as? [String: String] ?? p.styles
+                p.dictionary = d["dictionary"] as? [String] ?? []
+                p.replacements = (d["replacements"] as? [[String: String]] ?? []).map { Replacement(from: $0["from"] ?? "", to: $0["to"] ?? "") }
+                dictation = p
+            }
+            userName = str("user_name")
+            mapsApp = str("maps_app").isEmpty ? "Apple Maps" : str("maps_app")
+            browserName = str("browser")
+            if let items = e["connectors"] { handle(["type": "connectors", "items": items]) }
+        case "connectors":
+            connectors = (e["items"] as? [[String: Any]] ?? []).map { c in
+                let v = { (k: String) in c[k] as? String ?? "" }
+                return ConnectorInfo(id: v("id"), name: v("name"), blurb: v("blurb"), symbol: v("symbol"), app: v("app"),
+                                     enabled: c["enabled"] as? Bool ?? true, state: v("state"), detail: v("detail"))
+            }
         case "error":
             errorText = str("message")
             mutateCurrent { if $0.status == "working" { $0.status = "error" } }

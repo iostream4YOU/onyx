@@ -17,7 +17,9 @@ from onyx.safety.policy import Policy
 from onyx.tools import load_all
 
 HUMAN = {
-    "send_text_message": "text {to}: “{text}”",
+    "replace_selected_text": "replace “{original}” with “{replacement}”",
+    "gmail_send": "send Gmail to {to} with subject “{subject}” and message “{body}”",
+    "send_text_message": "WhatsApp {to}: “{text}”",
     "run_shell": "run the command: {command}",
     "run_shortcut": "run the “{name}” shortcut",
     "click_element": "click “{label}”",

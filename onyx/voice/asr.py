@@ -113,3 +113,26 @@ def strip_wake_word(text: str, wake_words: list[str]) -> str | None:
         if m:
             return t[m.end():].strip()
     return None
+
+
+def quiet_speech_retry(audio: np.ndarray) -> np.ndarray | None:
+    """Prepare one louder pass for a quiet manual command that came back empty."""
+    peak = float(np.max(np.abs(audio)))
+    if not 0.004 <= peak < 0.12:
+        return None
+    boosted = audio * min(8.0, 0.35 / peak)
+    return boosted if has_speech(boosted) else None
+
+
+def has_speech(audio: np.ndarray) -> bool:
+    """Require multiple speech frames before treating an uncertain recognition as a request."""
+    from onyx.voice.vad import SpeechDetector
+
+    detector = SpeechDetector()
+    hits = 0
+    for start in range(0, len(audio), 480):
+        if detector.is_speech(audio[start : start + 480], 0.65):
+            hits += 1
+            if hits >= 5:
+                return True
+    return False

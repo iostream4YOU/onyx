@@ -30,6 +30,7 @@ def steps(text, voice=False):
 
 
 @pytest.mark.parametrize("text,expected", [
+    ("Yeah. What time is it?", [("clock", {})]),
     ("Launch Calculator please", [("open_app", {"name": "Calculator"})]),
     ("hey onyx, can you open notes", [("open_app", {"name": "Notes"})]),
     ("set the volume to 30", [("set_volume", {"level": 30})]),
@@ -113,6 +114,78 @@ def test_music_catalog_respects_explicit_artist(monkeypatch):
     monkeypatch.setattr("urllib.request.urlopen", lambda *args, **kwargs: io.StringIO(json.dumps({"results": results})))
     assert media.catalog_lookup("Flashing Lights by Kanye West", "us")["artistName"] == "Kanye West"
     assert media.catalog_lookup("Flashing Lights by Unknown Artist", "us") is None
+
+
+def test_music_catalog_matches_collaborations_and_spoken_titles(monkeypatch):
+    from onyx.tools import media
+
+    tracks = (
+        {"trackName": "Timeless", "artistName": "The Weeknd & Playboi Carti"},
+        {"trackName": "São Paulo", "artistName": "The Weeknd & Anitta"},
+        {"trackName": "ALL THE LOVE", "artistName": "Kanye West & Andre Troutman"},
+        {"trackName": "SICKO MODE", "artistName": "Travis Scott"},
+        {"trackName": "03' Bonnie & Clyde", "artistName": "JAŸ-Z & Beyoncé"},
+    )
+    monkeypatch.setattr(media, "_search_catalog", lambda *args: tracks)
+    for query, expected in (
+        ("Timeless by Playboy Carti", "Timeless"),
+        ("Sao Paulo by weekend", "São Paulo"),
+        ("All the Love by Kanye", "ALL THE LOVE"),
+        ("Seco Mode by Travis Scott", "SICKO MODE"),
+        ("Zero Three Bonnie and Clyde by Jay Z", "03' Bonnie & Clyde"),
+        ("Bonnie and Clyde by J Z", "03' Bonnie & Clyde"),
+    ):
+        assert media.catalog_lookup(query, "in")["trackName"] == expected
+    assert media.catalog_lookup("Father by Kanye West", "in") is None
+    assert media.catalog_lookup("Wybin song", "in") is None
+
+
+def test_music_expands_title_and_artist_search_before_giving_up(monkeypatch):
+    from onyx.tools import media
+
+    father = {"trackName": "FATHER", "artistName": "Kanye West & Travis Scott"}
+    searches = []
+
+    def lookup(country, term, filters, interval):
+        searches.append((term, dict(filters)["limit"]))
+        return (father,) if searches[-1] == ("father kanye west", 100) else ()
+
+    monkeypatch.setattr(media, "_search_catalog", lookup)
+    assert media.catalog_lookup("Father by Kanye West", "in") == father
+    assert searches == [("father by kanye west", 10), ("father kanye west", 100)]
+
+
+def test_music_distinguishes_a_requested_remix_from_the_original(monkeypatch):
+    from onyx.tools import media
+
+    original = {"trackName": "Water", "artistName": "Tyla"}
+    remix = {"trackName": "Water (Remix)", "artistName": "Tyla & Travis Scott"}
+    other = {"trackName": "Water (Remix)", "artistName": "Tyla & Marshmello"}
+    tracks = (original, other, remix)
+    monkeypatch.setattr(media, "_search_catalog", lambda *args: tracks)
+
+    spoken = "Play Travis Scott version of Water by Tyla."
+    assert steps(spoken, voice=True) == [
+        ("play_song", {"query": "Travis Scott version of Water by Tyla"})]
+    assert media.catalog_lookup("Water by Tyla", "in") == original
+    assert media.catalog_lookup("Travis Scott's version of Water by Tyla", "in") == remix
+    assert media.catalog_lookup("Water by Tyla and Travis Scott", "in") == remix
+    assert media.catalog_lookup("Kanye West version of Water by Tyla", "in") is None
+
+
+def test_music_retries_only_the_same_song_and_credit(monkeypatch):
+    from onyx.tools import media
+
+    single = {"trackName": "Father", "artistName": "Kanye West & Travis Scott", "artistId": 1, "trackId": 2}
+    covers = (
+        {**single, "artistName": "Another Artist", "trackId": 3, "trackViewUrl": "cover"},
+        {**single, "trackId": 4, "trackViewUrl": "album"},
+    )
+    tried = []
+    monkeypatch.setattr(media, "_catalog_rows", lambda *args, **kwargs: covers)
+    monkeypatch.setattr(media, "_open_catalog_track", lambda hit: tried.append(hit["trackId"]) or hit["trackId"] == 4)
+    assert media._play_catalog_track(single) == "Playing Father by Kanye West & Travis Scott in Apple Music."
+    assert tried == [2, 4]
 
 
 def test_catalog_uses_the_song_title_to_resolve_shortlisted_artists(monkeypatch):

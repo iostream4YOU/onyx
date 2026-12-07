@@ -9,8 +9,10 @@ def load_all() -> ToolRegistry:
         alarms,
         apps,
         attachments,
+        contacts,
         display,
         files,
+        maps,
         media,
         memory_tools,
         messaging,
@@ -24,6 +26,7 @@ def load_all() -> ToolRegistry:
         ui,
         undo_tools,
         web,
+        workspace,
     )
 
     return REGISTRY

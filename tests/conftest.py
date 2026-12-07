@@ -29,3 +29,9 @@ def _keep_traces_out_of_the_real_log(tmp_path, monkeypatch):
     monkeypatch.setattr(app, "write_trace",
                         lambda request, result, extra=None, cfg=None:
                         real(request, result, extra, cfg or Config(data_dir=tmp_path)))
+
+
+@pytest.fixture(autouse=True)
+def _keep_tests_off_the_real_settings(tmp_path, monkeypatch):
+    """Tests must not read or write the user's ~/.onyx (settings, dictation history)."""
+    monkeypatch.setenv("ONYX_HOME", str(tmp_path / "onyx_home"))

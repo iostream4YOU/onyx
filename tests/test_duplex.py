@@ -173,20 +173,24 @@ def test_held_key_releases_directly_to_final_transcription(monkeypatch):
     s.audio.ready = True
     s.handle({"type": "ptt_start"})
     block = np.ones(BLOCK, dtype=np.float32)
+    tail = np.full(BLOCK + 160, 0.5, dtype=np.float32)
     reads = 0
 
     def read(timeout):
         nonlocal reads
         reads += 1
         if reads == 20:
+            s.handle({"type": "mic", "pcm": b64(tail)})
             s.handle({"type": "ptt_end"})
+            s.handle({"type": "mic", "pcm": b64(np.full(BLOCK, -0.5, dtype=np.float32))})
         return block
 
     def final(audio, engaged, strip_wake_word, mode):
         assert engaged and mode == "command"
         assert not s.audio.ready
         assert '"type": "mic_off"' in s.out.getvalue()
-        assert np.array_equal(audio, np.tile(block, 20))
+        assert np.array_equal(audio[:20 * BLOCK], np.tile(block, 20))
+        assert np.allclose(audio[20 * BLOCK:], tail, atol=1 / 16384)
         s.quit.set()
 
     monkeypatch.setattr(s.audio, "read", read)
@@ -214,7 +218,7 @@ def test_dictation_types_cleaned_text_instead_of_asking(monkeypatch):
     monkeypatch.setattr("onyx.voice.dictation.insert", lambda text: typed.append(text) or "ok")
     s, buf = _server()
     s.hands_free = False
-    speech = _speech("Um, I will be there at five, actually make that six.")
+    speech = _speech("Um, we launch on Monday, actually make that Tuesday.")
     t = threading.Thread(target=s._duplex, daemon=True)
     t.start()
     s.handle({"type": "dictate_start"})
@@ -224,7 +228,7 @@ def test_dictation_types_cleaned_text_instead_of_asking(monkeypatch):
     while not typed and time.time() < deadline:
         time.sleep(0.05)
     s.audio.ready = False
-    assert typed and "six" in typed[0].lower().replace("6", "six") and "five" not in typed[0].lower()
+    assert typed and "tuesday" in typed[0].lower() and "monday" not in typed[0].lower()
     assert not typed[0].lower().startswith("um")
     assert s.requests.empty()  # dictation never becomes a request
     events = [json.loads(l) for l in buf.getvalue().splitlines()]

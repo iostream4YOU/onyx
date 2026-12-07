@@ -273,7 +273,7 @@ def get_selected_text() -> str:
     focused = _attr(AS.AXUIElementCreateSystemWide(), "AXFocusedUIElement")
     selected = _attr(focused, "AXSelectedText") if focused is not None else None
     if isinstance(selected, str) and selected.strip():
-        return selected.strip()
+        return selected
     # Many apps (browsers, Electron) don't expose the selection: copy it and restore the clipboard.
     before = subprocess.run(["pbpaste"], capture_output=True, text=True).stdout
     press_keys("cmd+c")
@@ -336,3 +336,43 @@ def press_keys(keys: str) -> str:
 
 
 _ = frontmost_app
+
+
+@tool(Risk.READ, untrusted=True, hidden=True)
+def read_pointed_item() -> str:
+    """Identify the accessible item directly beneath the mouse pointer and read its label."""
+    _need_access()
+    import Quartz
+
+    point = Quartz.CGEventGetLocation(Quartz.CGEventCreate(None))
+    AS = _AS()
+    err, element = AS.AXUIElementCopyElementAtPosition(AS.AXUIElementCreateSystemWide(), point.x, point.y, None)
+    if err or element is None:
+        return "No accessible item found under the pointer."
+    for _ in range(3):
+        role = str(_attr(element, "AXRole") or "")
+        if role in ("AXSecureTextField",) or _attr(element, "AXSubrole") == "AXSecureTextField":
+            return "The pointer is over a secure text field."
+        label = _label(element, role)
+        if label:
+            return f"{INTERESTING.get(role, role)}: {label}"
+        element = _attr(element, "AXParent")
+        if element is None:
+            break
+    return "The pointed item has no accessible label."
+
+
+@tool(Risk.DANGER, hidden=True)
+def replace_selected_text(original: str, replacement: str) -> str:
+    """Replace highlighted editable text after confirming. Pass the exact text returned by get_selected_text."""
+    _need_access()
+    AS = _AS()
+    element = _attr(AS.AXUIElementCreateSystemWide(), "AXFocusedUIElement")
+    if element is None or not original.strip() or _attr(element, "AXSelectedText") != original:
+        raise MacError("The selection changed or this app doesn't expose it. Select the text again.")
+    if _attr(element, "AXSubrole") == "AXSecureTextField":
+        raise MacError("This is a secure field.")
+    err = AS.AXUIElementSetAttributeValue(element, "AXSelectedText", replacement)
+    if err:
+        raise MacError("This app doesn't allow direct editing of the selected text.")
+    return "Replaced the selected text."

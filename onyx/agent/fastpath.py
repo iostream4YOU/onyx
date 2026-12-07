@@ -83,8 +83,8 @@ _TRAIL = re.compile(r"[\s,]*(?:\bplease\b|\bfor me\b|\bright now\b|\bnow\b|\btha
 
 
 # Words speech recognition gets wrong in commands ("U2" for YouTube was heard in real use).
-_HEARD = [(re.compile(r"\b(?:u2|u-2|you tube|u tube|utube|youtub|you-tube)\b", re.I), "YouTube"),
-          (re.compile(r"\b(?:breve|brav)\s+browser\b", re.I), "Brave Browser"),
+_HEARD = [(re.compile(r"\b(?:u2|u-2|you tube|u tube|utube|youtub|yotube|you-tube|ютуб)\b", re.I), "YouTube"),
+          (re.compile(r"\b(?:(?:breve|brav)\s+browser|bray\s+bowser)\b", re.I), "Brave Browser"),
           (re.compile(r"\bg mail\b", re.I), "Gmail")]
 _DEFAULT_BROWSER = re.compile(r"\s+(?:on|in|using|with)\s+(?:the\s+|my\s+|a\s+)?(?:web\s+)?(?:default\s+)?browser$", re.I)
 
@@ -140,6 +140,8 @@ def _num(x: str) -> float | None:
 
 
 def _time_clause(t: str) -> Step | None:
+    # A leading acknowledgement can leak into an otherwise complete spoken clock question.
+    t = re.sub(r"^(?:yeah|yep)[,.!?]\s+", "", t, flags=re.I)
     if re.fullmatch(r"(?:what(?:'s| is) the time|what time is it|time|tell me the time|what's the time now)", t, re.I):
         now = dt.datetime.now()
         return Step(say="", action=lambda a: f"It's {now:%-I:%M %p}.", label="clock")
@@ -317,6 +319,8 @@ def _music_clause(t: str) -> Step | None:
 def _search_clause(t: str) -> Step | None:
     from onyx.tools.web import SITE_NAMES, SITE_SEARCH, site_search_url
 
+    if re.search(r"\b(?:g[ -]?mail|google (?:docs?|tasks?))\b", t, re.I):
+        return None
     t = _DEFAULT_BROWSER.sub("", t)
     # The site can come first: "search on YouTube the new trailer", "on YouTube, search the new trailer".
     front = (re.fullmatch(r"(?:search|look up|search up|look)\s+(?:on|in)\s+(?:the\s+)?([\w .]+?)\s+(?:for\s+)?(.+)", t, re.I)
@@ -534,7 +538,7 @@ def _song_clause(t: str) -> Step | None:
     elif re.search(r"\bactually\b", q, re.I):
         return None
     if re.fullmatch(r"(?:it|that|this|music|a song|songs|something|anything|the (?:next|previous|last|first|second|third)\b.*|"
-                    r"(?:the )?(?:first|second|third|top)\b.*|.*\b(?:video|youtube|spotify)\b.*)", q, re.I) or len(q) > 80:
+                    r"(?:the )?(?:first|second|third|top)\b.*|.*\b(?:video|youtube|spotify|browser)\b.*)", q, re.I) or len(q) > 80:
         return None
     q = _context.get().get("music_corrections", {}).get(q.casefold(), q)
     return Step(say=f"Playing {q} in Apple Music", tool="play_song", args={"query": q}, use_output=True)
@@ -595,7 +599,234 @@ def _alarm_snooze(minutes: int) -> str:
     return f"Snoozed until {at:%-I:%M %p}."
 
 
-CLAUSES = [_time_clause, _levels_clause, _mode_clause, _alarm_clause, _timer_clause, _music_clause, _now_playing_clause,
+# ---------------------------------------------------------------- connectors: email, messages, maps, music
+
+def _on(cid: str) -> bool:
+    try:
+        from onyx import connectors
+
+        return connectors.enabled(cid)
+    except Exception:
+        return True
+
+
+_WEEKDAYS = re.compile(r"\b(monday|tuesday|wednesday|thursday|friday|saturday|sunday|january|february|march|april|"
+                       r"june|july|august|september|october|november|december|i)\b", re.I)
+
+
+def sentence(text: str) -> str:
+    """"we have a meet on sunday" -> "We have a meet on Sunday."""
+    t = text.strip().strip("\"'")
+    t = _WEEKDAYS.sub(lambda m: m.group(1).capitalize() if m.group(1).lower() != "i" else "I", t)
+    t = t[:1].upper() + t[1:]
+    return t if t[-1:] in ".!?" else t + "."
+
+
+def subject_from(message: str) -> str:
+    """A short subject from the message: "we have a meet on sunday" -> "Meet on Sunday"."""
+    t = message.strip().rstrip(".!?")
+    t = re.sub(r"^(?:that\s+|just\s+)?(?:(?:i|we|you|they)(?:'re|'ll|'ve)?\s+(?:have|has|had|am|are|is|will|need|want|"
+               r"would like|got|can|should)?\s*(?:to\s+)?)?(?:a|an|the|our|my)?\s*", "", t, flags=re.I)
+    words = (t or message).split()
+    short = " ".join(words[:7])
+    short = _WEEKDAYS.sub(lambda m: m.group(1).capitalize(), short)
+    return short[:1].upper() + short[1:] if short else "Hello"
+
+
+def first_name() -> str:
+    import pwd
+
+    try:
+        from onyx import settings
+
+        name = settings.get("user_name") or pwd.getpwuid(__import__("os").getuid()).pw_gecos
+    except Exception:
+        name = ""
+    return (name or "").split()[0] if (name or "").split() else ""
+
+
+def greeting_name(to: str) -> str:
+    local = to.split("@")[0] if "@" in to else to
+    word = re.split(r"[._\-\d\s]+", local.strip())[0]
+    return word.capitalize() if word.isalpha() else ""
+
+
+def email_body(to: str, message: str) -> str:
+    if re.match(r"(?:hi|hey|hello|dear|good (?:morning|afternoon|evening))\b", message.strip(), re.I):
+        hi = ""  # the message already greets them
+    else:
+        hi = f"Hi {greeting_name(to)}," if greeting_name(to) else "Hi,"
+    sign = first_name()
+    if not hi:
+        return f"{sentence(message)}\n\nBest," + (f"\n{sign}" if sign else "")
+    sign = first_name()
+    return f"{hi}\n\n{sentence(message)}\n\nBest," + (f"\n{sign}" if sign else "")
+
+
+def _resolve_email(args: dict) -> dict:
+    from onyx.tools.contacts import resolve, spoken_email
+
+    to = args.get("to", "")
+    addr = spoken_email(to)
+    if addr:
+        args["to"] = addr
+    else:
+        try:
+            args["to"] = resolve(to, "email")[1]
+        except Exception:
+            pass  # the tool says what's missing
+    args["body"] = email_body(args["to"], args.pop("message", ""))
+    return args
+
+
+_SAYING = r"\s*[,:]?\s+(?:saying|that says|which says|telling (?:him|her|them)|to tell (?:him|her|them)|to say|and say|asking(?: (?:him|her|them))?|that)[:,]?\s+"
+_EMAIL = re.compile(
+    rf"(send|write|draft|compose|shoot)\s+(?:an?\s+|a\s+quick\s+)?(?:e-?mail|mail|gmail(?:\s+message)?|email message)\s+to\s+(.+?){_SAYING}(.+)|"
+    rf"(e-?mail|mail)\s+(.+?){_SAYING}(.+)", re.I | re.S)
+
+
+_INBOX = re.compile(r"(?:do i have |are there |got )?any (?:new |unread )+(?:e-?mails?|mails?|messages in (?:my )?(?:inbox|gmail))|"
+                    r"(?:check|show|read)(?: me)? my (?:e-?mails?|mail|inbox|gmail)|what(?:'s| is) (?:new )?in my (?:inbox|gmail)|"
+                    r"(?:show|list)(?: me)? (?:my )?unread (?:e-?mails?|mail)", re.I)
+
+
+_SUBJECT = re.compile(r"[,;]?\s+(?:with|and)\s+(?:the\s+|a\s+)?subject(?:\s+line)?(?:\s+(?:as|of|being|is))?\s*[:,-]?\s+"
+                      r"[\"“']?(?P<subject>.+?)[\"”']?(?=" + _SAYING.replace("\\s*[,:]?", "", 1) + r"|[.!]?$)", re.I | re.S)
+
+
+def _split_subject(t: str) -> tuple[str, str]:
+    """Take a spoken subject out of an email request: "... with subject Test mail saying hi" or
+    "... saying hi, with the subject Test mail". Returns the request without it, and the subject."""
+    m = _SUBJECT.search(t)
+    if not m or not m.group("subject").strip():
+        return t, ""
+    subject = m.group("subject").strip().rstrip(".,;:\"”' ")
+    rest = (t[:m.start()] + (" " + t[m.end("subject"):].lstrip("\"”' ") if m.end("subject") < len(t) else "")).strip()
+    rest = re.sub(r"[\"”']\s*$", "", rest)
+    return rest, subject[:1].upper() + subject[1:]
+
+
+def _email_clause(t: str) -> Step | None:
+    if _INBOX.fullmatch(t) and _on("gmail"):
+        from onyx.tools.workspace import gmail_status
+
+        if gmail_status() == "connected":
+            return Step(say="", tool="gmail_unread", args={"limit": 3}, use_output=True)
+        return None
+    t, subject = _split_subject(t)
+    m = _EMAIL.fullmatch(t)
+    if not m or not _on("gmail"):
+        return None
+    verb, to, message = (m.group(1), m.group(2), m.group(3)) if m.group(1) else ("send", m.group(5), m.group(6))
+    if not message.strip() or len(to) > 60:
+        return None
+    send = verb.lower() in ("send", "shoot", "email", "e-mail", "mail")
+    args = {"to": to.strip(), "subject": subject or subject_from(message), "message": message.strip()}
+    return Step(say="", tool="gmail_send" if send else "gmail_draft", args=args, prepare=_resolve_email, use_output=True)
+
+
+_MSG = re.compile(
+    rf"(?:send\s+(?:an?\s+)?(?:(whats ?app|text)\s+)?(?:message|text)?\s*to|(whats ?app|text|message))\s+(.+?)"
+    rf"(?:\s+(?:on|by|via|over|through)\s+(whats ?app))?{_SAYING}(.+)", re.I | re.S)
+
+
+_MSG_COMMA = re.compile(r"(?:send\s+(?:an?\s+)?)?(whats ?app|text|message)\s+(?:to\s+)?((?:\w+\s?){1,3}?)\s*[,:]\s*(?P<text>\S.*)",
+                        re.I | re.S)
+
+
+def _message_clause(t: str) -> Step | None:
+    """"Text Mom, I'm on my way" / "WhatsApp Rahul saying running late": all messages go by WhatsApp."""
+    if not _on("whatsapp"):
+        return None
+    m = _MSG.fullmatch(t)
+    c = None if m else _MSG_COMMA.fullmatch(t)
+    if c:
+        who, text = c.group(2).strip(), c.group("text").strip()
+        if not text or re.fullmatch(r"(?:me|it|this|that|the)", who, re.I):
+            return None
+        return Step(say="", tool="whatsapp_send", args={"to": who, "text": text[:1].upper() + text[1:]}, use_output=True)
+    if not m:
+        return None
+    who, text = m.group(3).strip(), m.group(5).strip()
+    if not text or len(who) > 40 or re.search(r"\b(?:mail|email)\b", who, re.I):
+        return None
+    draft = re.match(r"\s*(?:draft|write)", t, re.I) is not None
+    return Step(say="", tool="whatsapp_draft" if draft else "whatsapp_send",
+                args={"to": who, "text": text[:1].upper() + text[1:]}, use_output=True)
+
+
+_MODES = {"walk": "walking", "walking": "walking", "on foot": "walking", "transit": "transit", "train": "transit",
+          "bus": "transit", "metro": "transit", "public transport": "transit", "bike": "cycling", "cycling": "cycling",
+          "car": "driving", "driving": "driving", "drive": "driving"}
+
+
+def _maps_clause(t: str) -> Step | None:
+    if not _on("maps"):
+        return None
+    how_re = r"(?:\s+(?:by|on|via)\s+(walk|walking|foot|transit|train|bus|metro|public transport|bike|cycling|car|driving))?"
+    lead = r"(?:(?:get|give me|show(?: me)?|find|open)\s+)?(?:the\s+)?(?:directions|route|the way|way|drive|how to get)"
+    m = re.fullmatch(lead + r"\s+from\s+(.+?)\s+to\s+(.+?)" + how_re, t, re.I)
+    if m:
+        origin, dest, how = m.group(1), m.group(2), m.group(3)
+    else:
+        m = re.fullmatch(lead + r"\s+to\s+(.+?)\s+from\s+(.+?)" + how_re, t, re.I)
+        dest, origin, how = (m.group(1), m.group(2), m.group(3)) if m else (None, None, None)
+    if m and 0 < len(dest) <= 80 and 0 < len(origin) <= 80:
+        return Step(say="", tool="get_directions",
+                    args={"destination": dest.strip(), "origin": origin.strip(), "mode": _MODES.get((how or "driving").lower(), "driving")},
+                    use_output=True)
+    m = re.fullmatch(r"(?:(?:get|give me|show(?: me)?|find)\s+)?(?:the\s+)?(?:directions|route|the way)\s+(?:to|for)\s+(.+?)"
+                     r"(?:\s+(?:by|on|via)\s+(walk|walking|foot|transit|train|bus|metro|public transport|bike|cycling|car|driving))?|"
+                     r"(?:navigate|take me|drive|walk)\s+to\s+(.+?)|how (?:do i|can i|to) get to\s+(.+?)"
+                     r"(?:\s+(?:by|on|via)\s+(walk|walking|foot|transit|train|bus|metro|public transport|bike|cycling|car|driving))?",
+                     t, re.I)
+    if m:
+        dest = (m.group(1) or m.group(3) or m.group(4) or "").strip()
+        how = m.group(2) or m.group(5) or ("walk" if t.lower().startswith("walk") else "driving")
+        if not dest or len(dest) > 80:
+            return None
+        return Step(say="", tool="get_directions", args={"destination": dest, "mode": _MODES.get(how.lower(), "driving")},
+                    use_output=True)
+    m = re.fullmatch(r"(?:find|show(?: me)?|search for|look for|where(?:'s| is| are)(?: the)?(?: nearest| closest)?)\s+"
+                     r"(?:an?\s+|some\s+|the\s+)?(?:nearest\s+|closest\s+|good\s+)?(.+?)\s+(?:near me|nearby|around me|around here|close by)", t, re.I)
+    if m:
+        return Step(say="", tool="search_nearby", args={"query": m.group(1).strip()}, use_output=True)
+    m = re.fullmatch(r"(?:show|find|open)\s+(.+?)\s+(?:on|in)\s+(?:the\s+)?(?:apple\s+|google\s+)?maps?", t, re.I)
+    if m:
+        return Step(say="", tool="show_on_map", args={"place": m.group(1).strip()}, use_output=True)
+    return None
+
+
+def _music_extra_clause(t: str) -> Step | None:
+    if not _on("music"):
+        return None
+    if re.fullmatch(r"(?:turn\s+)?shuffle(?:\s+(?:on|it|this|the music|my music))?(?:\s+on)?|shuffle (?:the )?(?:songs|music)", t, re.I):
+        return Step(say="", tool="music_shuffle", args={"on": True}, use_output=True)
+    if re.fullmatch(r"(?:turn\s+)?(?:shuffle\s+off|off\s+shuffle)|stop shuffl(?:e|ing)|(?:turn|switch)\s+off\s+shuffle", t, re.I):
+        return Step(say="", tool="music_shuffle", args={"on": False}, use_output=True)
+    if re.fullmatch(r"(?:repeat|loop)\s+(?:this|this song|the song|it|this track)|put (?:this|it) on repeat", t, re.I):
+        return Step(say="", tool="music_repeat", args={"mode": "one"}, use_output=True)
+    if re.fullmatch(r"(?:turn\s+)?(?:repeat|loop)\s+off|stop (?:repeating|looping)", t, re.I):
+        return Step(say="", tool="music_repeat", args={"mode": "off"}, use_output=True)
+    m = re.fullmatch(r"(?:skip|go|jump|fast forward)\s+(?:ahead|forward)?\s*(?:by\s+)?(\d{1,3}|ten|fifteen|twenty|thirty|a few)?\s*(?:seconds|secs)?|"
+                     r"(?:rewind|go back|skip back|jump back)\s+(?:by\s+)?(\d{1,3}|ten|fifteen|twenty|thirty|a few)?\s*(?:seconds|secs)", t, re.I)
+    if m and re.search(r"ahead|forward|rewind|back", t, re.I):
+        words = {"ten": 10, "fifteen": 15, "twenty": 20, "thirty": 30, "a few": 10}
+        raw = (m.group(1) or m.group(2) or "15").lower()
+        n = int(words.get(raw, raw)) if str(words.get(raw, raw)).isdigit() else 15
+        back = re.search(r"rewind|back", t, re.I) is not None
+        return Step(say="", tool="music_seek", args={"seconds": -n if back else n}, use_output=True)
+    if re.fullmatch(r"(?:i\s+)?love this(?: song| track)?|(?:favou?rite|star|like)\s+(?:this|this song|this track|the song)|"
+                    r"add (?:this|this song|it) to (?:my )?favou?rites", t, re.I):
+        return Step(say="", tool="favorite_song", use_output=True)
+    m = re.fullmatch(r"play\s+(?:my\s+)?(.+?)\s+playlist|play\s+(?:the\s+|my\s+)?playlist\s+(.+)", t, re.I)
+    if m:
+        return Step(say="", tool="play_playlist", args={"name": (m.group(1) or m.group(2)).strip()}, use_output=True)
+    return None
+
+
+CLAUSES = [_email_clause, _message_clause, _maps_clause, _music_extra_clause,
+           _time_clause, _levels_clause, _mode_clause, _alarm_clause, _timer_clause, _music_clause, _now_playing_clause,
            _first_result_clause, _search_clause, _song_clause, _reminder_clause, _quit_clause, _open_clause]
 
 

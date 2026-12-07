@@ -124,22 +124,53 @@ def test_simple_screen_question_speaks_observed_text_without_model(monkeypatch):
     state = SimpleNamespace(front_app="Terminal", windows=[window], lines=[
         Line("Other app text", 550, 110, 100, 15, 1),
         Line("Traceback (most recent call last):", 30, 120, 100, 15, 1),
-        Line("ValueError: invalid input", 30, 140, 100, 15, 1),
+        Line("SONDecodeError: invalid input", 30, 140, 100, 15, 1),
     ])
     watcher = SimpleNamespace(state=state, private_apps={"Passwords"})
     monkeypatch.setattr(screen, "has_permission", lambda: True)
     monkeypatch.setattr(screen, "_live", lambda: watcher)
     monkeypatch.setattr(screen, "visible_windows", lambda: [window])
     monkeypatch.setattr(screen, "frontmost_app", lambda: "Terminal")
+    monkeypatch.setattr(screen, "_visible_editor_text", lambda app: "JSONDecodeError: invalid input")
     s, buf = make([])
     s.run_request("What's on my screen?", "ptt")
     answer = next(e for e in events(buf) if e["type"] == "answer")
-    assert answer["fast"] and answer["text"] == "Terminal is in front. I can read “ValueError: invalid input”"
+    assert answer["fast"] and answer["text"] == "Terminal is in front. I can read “JSONDecodeError: invalid input”"
     assert s.agent.history_tainted()
     assert any(m["role"] == "tool" and m["content"].startswith("<untrusted") for m in s.agent.history)
-    assert "ValueError" not in s.agent.history[-1]["content"]
+    assert "JSONDecodeError" not in s.agent.history[-1]["content"]
     monkeypatch.setattr(screen, "frontmost_app", lambda: "Passwords")
     assert screen.screen_overview() == "Passwords is in front. Its contents are private."
+
+
+def test_quiet_command_retry_only_queues_known_commands(monkeypatch):
+    from types import SimpleNamespace
+
+    import numpy as np
+    from onyx.voice.asr import strip_wake_word
+
+    audio = np.ones(8000, dtype=np.float32) * 0.02
+    monkeypatch.setattr("onyx.voice.asr.quiet_speech_retry", lambda samples: samples * 4)
+    for second, expected in (("What's on my screen?", ("What's on my screen?", "ptt")),
+                             ("Some background conversation", None)):
+        s, _ = make([])
+        guesses = iter(("", second))
+        s.asr = SimpleNamespace(transcribe=lambda _samples: (next(guesses), 0))
+        s._handle_utterance(audio, True, strip_wake_word, mode="command")
+        assert (s.requests.get_nowait() if not s.requests.empty() else None) == expected
+
+
+def test_background_without_detected_speech_does_not_queue_model_request(monkeypatch):
+    from types import SimpleNamespace
+
+    import numpy as np
+    from onyx.voice.asr import strip_wake_word
+
+    s, _ = make([])
+    s.asr = SimpleNamespace(transcribe=lambda _samples: ("Who bless me?", 0))
+    monkeypatch.setattr("onyx.voice.vad.SpeechDetector", lambda: SimpleNamespace(is_speech=lambda *_: False))
+    s._handle_utterance(np.zeros(8000, dtype=np.float32), True, strip_wake_word, mode="command")
+    assert s.requests.empty()
 
 
 def test_idle_speech_models_are_unloaded_to_free_memory():
@@ -161,3 +192,23 @@ def test_idle_speech_models_are_unloaded_to_free_memory():
     assert s._unload_idle(now + s.VOICE_IDLE_S + 1) == []       # never mid-sentence
     s.speaker.speaking = False
     assert s._unload_idle(now + s.VOICE_IDLE_S + 1) == ["voice"] and s.speaker is None
+
+
+def test_composer_confirm_carries_fields_and_returns_edits():
+    sent = []
+    s, buf = make([call("send_text_message", to="+1555", text="Running late"), "Sent."],
+                  mocks={"send_text_message": lambda to, text: sent.append((to, text)) or "Sent."})
+
+    def app_edits_and_sends():
+        for _ in range(500):
+            ev = [e for e in events(buf) if e["type"] == "confirm"]
+            if ev:
+                assert ev[0]["composer"] == "whatsapp" and ev[0]["args"] == {"to": "+1555", "text": "Running late"}
+                s.handle({"type": "confirm_reply", "id": ev[0]["id"], "approve": True,
+                          "args": {"to": "+1555", "text": "Running 10 min late"}})
+                return
+            time.sleep(0.01)
+
+    threading.Thread(target=app_edits_and_sends, daemon=True).start()
+    s.run_request("text +1555 running late", "typed")
+    assert sent == [("+1555", "Running 10 min late")]

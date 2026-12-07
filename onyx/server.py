@@ -6,7 +6,12 @@ lines: commands on stdin, events on stdout. The engine is the same one the CLI u
 Commands (app -> server)
   {"type": "ask", "text": "..."}                  typed request
   {"type": "listen"}                              mic button: listen now, no wake word needed
-  {"type": "confirm_reply", "id": "...", "approve": true}
+  {"type": "confirm_reply", "id": "...", "approve": true, "args": {...}}   args: fields edited in the composer
+  {"type": "hub"}                                 everything the Hub window shows (stats, history, settings)
+  {"type": "set_dictation", "key": "polish"|"styles"|"dictionary"|"replacements", "value": ...}
+  {"type": "set_pref", "key": "user_name"|"maps_app", "value": "..."}
+  {"type": "connectors"}                          list connectors (Gmail, Apple Music, Maps, Messages)
+  {"type": "set_connector", "id": "gmail", "value": bool}
   {"type": "stop"}                                stop speaking (barge-in)
   {"type": "undo"}
   {"type": "set", "key": "hands_free"|"speak"|"screen", "value": bool}
@@ -22,7 +27,9 @@ Events (server -> app)
   delta {text}             streamed reply text
   retract                  the draft reply was withdrawn by the grounding check
   tool {phase, name, ...}  a tool call started or ended
-  confirm {id, what, why}  needs approval;  confirm_done {id, approve}
+  confirm {id, what, why, [tool, composer, args]}  needs approval (composer mail|message|whatsapp)
+  confirm_done {id, approve}
+  connectors {items: [{id, name, blurb, symbol, app, enabled, state, detail}]}
   answer {text, ms, steps, ttft}
   settings {...}           current toggles
   error {message}
@@ -330,7 +337,8 @@ class Server:
             self.follow_up_until = time.time() + 120
             self.set_state("dictating" if self.ptt == "dictate" else "listening")
         elif t in ("ptt_end", "dictate_end"):
-            self.ptt_release.set()
+            if self.ptt is not None:
+                self.ptt_release.set()
         elif t in ("alarm_stop", "alarm_snooze"):
             from onyx.tools.alarms import ALARMS
 
@@ -340,10 +348,12 @@ class Server:
                 ALARMS.snooze()
             self.send("alarm_done")
         elif t == "ptt_cancel":  # the key was part of a shortcut, or only tapped: discard what was captured
-            self.ptt_discard = True
-            self.ptt_release.set()
+            if self.ptt is not None:
+                self.ptt_discard = True
+                self.ptt_release.set()
         elif t == "mic":
-            self.audio.feed_mic(cmd.get("pcm", ""))
+            if not self.ptt_release.is_set():
+                self.audio.feed_mic(cmd.get("pcm", ""))
         elif t == "played":
             self.audio.on_played(int(cmd.get("id", 0)))
         elif t == "audio_ready":
@@ -373,7 +383,34 @@ class Server:
                 self.agent.reset()
             runtime.attachments().clear()
         elif t == "confirm_reply":
-            self.answer_confirm(str(cmd.get("id")), bool(cmd.get("approve")))
+            self.answer_confirm(str(cmd.get("id")), bool(cmd.get("approve")), cmd.get("args"))
+        elif t == "hub":
+            threading.Thread(target=self.send_hub, daemon=True).start()
+        elif t == "set_dictation":
+            from onyx.voice import profile
+
+            try:
+                profile.save(str(cmd.get("key")), cmd.get("value"))
+            except (KeyError, ValueError, TypeError) as e:
+                self.send("error", message=f"Couldn't save that dictation setting: {e}")
+            threading.Thread(target=self.send_hub, daemon=True).start()
+        elif t == "set_pref":  # plain preferences from the Hub: your name, maps app
+            from onyx import settings
+
+            key, val = str(cmd.get("key")), cmd.get("value")
+            if key in ("user_name", "maps_app") and isinstance(val, str):
+                settings.save(key, val.strip())
+            threading.Thread(target=self.send_hub, daemon=True).start()
+        elif t == "connectors":
+            threading.Thread(target=self.send_connectors, daemon=True).start()
+        elif t == "set_connector":
+            from onyx import connectors
+
+            try:
+                connectors.set_enabled(str(cmd.get("id")), bool(cmd.get("value")))
+            except KeyError:
+                self.send("error", message=f"Unknown connector {cmd.get('id')}")
+            threading.Thread(target=self.send_connectors, daemon=True).start()
         elif t == "stop":
             if self.speaker:
                 self.speaker.stop()
@@ -621,11 +658,24 @@ class Server:
 
     # ------------------------------------------------------------------ approvals
 
-    def confirm(self, what: str, why: str) -> bool:
+    # Calls whose fields the notch shows in an editable composer (To / Subject / text) before they run.
+    COMPOSERS = {"gmail_send": "mail", "gmail_draft": "mail", "gmail_reply": "mail", "send_text_message": "whatsapp",
+                 "whatsapp_send": "whatsapp"}
+
+    def send_connectors(self) -> None:
+        from onyx import connectors
+
+        self.send("connectors", items=connectors.listing())
+
+    def confirm(self, what: str, why: str, tool: str = "", args: dict | None = None):
         cid = uuid.uuid4().hex[:8]
-        entry = {"ev": threading.Event(), "approve": False}
+        entry = {"ev": threading.Event(), "approve": False, "args": None}
         self.confirms[cid] = entry
-        self.send("confirm", id=cid, what=what, why=why)
+        extra = {}
+        if tool in self.COMPOSERS and args:
+            extra = {"tool": tool, "composer": self.COMPOSERS[tool],
+                     "args": {k: v for k, v in args.items() if isinstance(v, str)}}
+        self.send("confirm", id=cid, what=what, why=why, **extra)
         self.set_state("waiting")
         if self.speak:
             self.ensure_speaker().say(f"Should I {what}?")
@@ -635,12 +685,16 @@ class Server:
         self.confirms.pop(cid, None)
         self.send("confirm_done", id=cid, approve=entry["approve"])
         self.set_state("thinking")
+        if entry["approve"] and entry["args"]:
+            return entry["args"]
         return entry["approve"]
 
-    def answer_confirm(self, cid: str, approve: bool) -> None:
+    def answer_confirm(self, cid: str, approve: bool, args: dict | None = None) -> None:
         entry = self.confirms.get(cid)
         if entry and not entry["ev"].is_set():
             entry["approve"] = approve
+            if approve and isinstance(args, dict):
+                entry["args"] = {str(k): str(v) for k, v in args.items()}
             entry["ev"].set()
 
     def _voice_confirm(self, cid: str) -> None:
@@ -752,8 +806,8 @@ class Server:
                 self.send("mic_off")
                 return
             blk = self.audio.read(0.1 if capturing and self.ptt else 1.0)
-            if blk is None and capturing and self.ptt is not None:
-                blk = np.zeros(480, dtype=np.float32)  # keep going so a key release is noticed at once
+            if blk is None and self.ptt is not None and (capturing or self.ptt_release.is_set()):
+                blk = np.empty(0, dtype=np.float32)
             if blk is None:
                 silent_reads += 1
                 if silent_reads >= 4:  # no audio from the app for 4 s: release its mic, use the local one
@@ -771,14 +825,10 @@ class Server:
                 continue
             silent_reads = 0
             if self.ptt and not capturing:
-                if self.ptt_release.is_set():  # key released before any speech: nothing to do
-                    self._end_ptt()
-                    continue
                 # Key held: start capturing at once (with the pre-roll), no voice-activity vote needed.
-                capturing, frames, silence, engaged = True, list(pre) + [blk], 0, True
+                capturing, frames, silence, engaged = True, list(pre), 0, True
                 self._utt += 1
                 last_partial = time.time()
-                continue
             if self.listen_now.is_set() and not capturing and time.time() > self.follow_up_until:
                 self.listen_now.clear()  # nobody spoke after the mic button: stop "listening"
                 self.send("heard", text="")
@@ -794,7 +844,7 @@ class Server:
                     det = SpeechDetector()
                 speech = det.is_speech(blk, 0.65 if speaking else 0.5) and not (speaking and not self.audio.aec)
                 votes.append(speech)
-            if capturing or self.state == "listening":
+            if blk.size and (capturing or self.state == "listening"):
                 self._level(float(np.sqrt(np.mean(np.square(blk)))))
             if not capturing:
                 pre.append(blk)
@@ -830,6 +880,8 @@ class Server:
                 self._utt += 1  # any caption still being computed is now stale
                 if held:
                     discard = self.ptt_discard
+                    if self.ptt_release.is_set() and not discard:
+                        frames.extend(self.audio.take_pending_input())
                     self._end_ptt(keep_state=not discard)
                     if discard:
                         continue
@@ -904,6 +956,20 @@ class Server:
         self.set_state("transcribing") if engaged else None
         with self._transcribe_lock:
             text, _ = self.asr.transcribe(audio)
+            if mode == "command" and not self.confirms:
+                from onyx.agent.fastpath import parse
+                from onyx.voice.asr import has_speech, quiet_speech_retry
+
+                if text:
+                    if parse(text, voice=True, context=self.fast_ctx) is None and not has_speech(audio):
+                        text = ""
+                else:
+                    retry = quiet_speech_retry(audio)
+                    if retry is not None:
+                        text, _ = self.asr.transcribe(retry)
+                        # A noisy second pass should not start an open-ended request.
+                        if text and parse(text, voice=True, context=self.fast_ctx) is None:
+                            text = ""
         if not text:
             if engaged and not self.busy.is_set():
                 self.set_state("idle")
@@ -947,15 +1013,39 @@ class Server:
         self.requests.put((request, "ptt" if mode == "command" else "voice"))
 
     def _dictate(self, raw: str) -> None:
-        from onyx.voice.dictation import clean, insert
+        from onyx.mac.osa import front_window_title, frontmost_app
+        from onyx.voice import profile
+        from onyx.voice.dictation import insert
 
-        text = clean(raw)
+        t0 = time.perf_counter()
+        app = frontmost_app()
+        llm = getattr(getattr(self, "agent", None), "llm", None)
+        result = profile.process(raw, app, front_window_title(), polisher=profile.llm_polisher(llm) if getattr(llm, "loaded", False) else None)
+        text = result["text"]
+        ok = True
         try:
             insert(text)
-            self.send("dictation", text=text, ok=True)
+            self.send("dictation", text=text, ok=True, style=result["style"])
         except Exception as e:
+            ok = False
             self.send("dictation", text=text, ok=False, error=str(e))
+        try:
+            profile.log(raw, result, app, ok, (time.perf_counter() - t0) * 1000)
+        except OSError:
+            pass
         self.set_state("idle")
+
+    # ------------------------------------------------------------------ the Hub window
+
+    def send_hub(self) -> None:
+        from onyx import connectors, settings
+        from onyx.agent.fastpath import first_name as _first_name
+        from onyx.hub import overview
+        from onyx.voice import profile
+
+        self.send("hub", **overview(), dictation=profile.load(), connectors=connectors.listing(),
+                  user_name=settings.get("user_name", "") or _first_name(), maps_app=settings.get("maps_app", "Apple Maps"),
+                  browser=settings.get("browser", "Brave Browser"))
 
     # ------------------------------------------------------------------ teach mode
 

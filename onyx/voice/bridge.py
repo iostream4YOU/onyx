@@ -61,6 +61,19 @@ class AppAudio:
             except queue.Empty:
                 return
 
+    def take_pending_input(self) -> list[np.ndarray]:
+        """Collect packets already received for the held key, including a partial final block."""
+        frames = []
+        while True:
+            try:
+                frames.append(self._blocks.get_nowait())
+            except queue.Empty:
+                break
+        if self._carry.size:
+            frames.append(self._carry)
+            self._carry = np.empty(0, dtype=np.float32)
+        return frames
+
     def input_stopped(self) -> None:
         """Discard late packets and any partial block when the app releases the device."""
         self.ready = False

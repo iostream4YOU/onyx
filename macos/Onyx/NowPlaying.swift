@@ -7,6 +7,15 @@ struct Track: Equatable {
     var album: String
     var playing: Bool
     var app: String  // "Music" or "Spotify"
+    var duration: Double = 0     // seconds; 0 when unknown
+    var position: Double = 0     // seconds, as of `stamp`
+    var stamp = Date()
+
+    /// Where playback is now, moving on from the last known position while it plays.
+    func elapsed(at now: Date) -> Double {
+        let p = playing ? position + now.timeIntervalSince(stamp) : position
+        return duration > 0 ? min(duration, max(0, p)) : max(0, p)
+    }
 }
 
 /// What's playing in Apple Music or Spotify, for the notch.
@@ -42,10 +51,14 @@ final class NowPlaying {
             model?.setTrack(nil, artwork: nil)
             return
         }
-        let t = Track(title: info["Name"] as? String ?? "", artist: info["Artist"] as? String ?? "",
+        var t = Track(title: info["Name"] as? String ?? "", artist: info["Artist"] as? String ?? "",
                       album: info["Album"] as? String ?? "", playing: state == "Playing", app: app)
+        let ms = (info["Total Time"] as? NSNumber ?? info["Duration"] as? NSNumber)?.doubleValue ?? 0
+        t.duration = ms / 1000
+        if let pos = (info["Playback Position"] as? NSNumber)?.doubleValue { t.position = pos }
         model?.setTrack(t, artwork: nil, keepArt: "\(t.app)|\(t.title)|\(t.artist)" == artKey)
         fetchArtwork(for: t)
+        fetchPosition(app: app)
     }
 
     /// Ask the app directly (used once at launch).
@@ -76,6 +89,7 @@ final class NowPlaying {
             if t.app == "Music" {
                 let d = Self.run("tell application \"Music\" to if (count of artworks of current track) > 0 then return raw data of artwork 1 of current track")
                 if let data = d?.data, !data.isEmpty { image = NSImage(data: data) }
+                if image == nil { image = Self.catalogArtwork(title: t.title, artist: t.artist) }
             } else if let s = Self.run("tell application \"Spotify\" to return artwork url of current track")?.stringValue,
                       let url = URL(string: s), let data = try? Data(contentsOf: url) {
                 image = NSImage(data: data)
@@ -85,6 +99,47 @@ final class NowPlaying {
                 self.model?.setArtwork(image)
             }
         }
+    }
+
+    /// Songs streamed from the Apple Music catalog carry no artwork Music will hand to AppleScript,
+    /// so look the cover up in Apple's public iTunes Search API (the engine uses it to find songs too).
+    private static func catalogArtwork(title: String, artist: String) -> NSImage? {
+        var c = URLComponents(string: "https://itunes.apple.com/search")!
+        c.queryItems = [URLQueryItem(name: "term", value: "\(title) \(artist)"), URLQueryItem(name: "entity", value: "song"),
+                        URLQueryItem(name: "limit", value: "5")]
+        guard let url = c.url, let data = try? Data(contentsOf: url),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let rows = json["results"] as? [[String: Any]] else { return nil }
+        let pick = rows.first { ($0["trackName"] as? String ?? "").caseInsensitiveCompare(title) == .orderedSame } ?? rows.first
+        guard let small = pick?["artworkUrl100"] as? String,
+              let big = URL(string: small.replacingOccurrences(of: "100x100bb", with: "300x300bb")),
+              let img = try? Data(contentsOf: big) else { return nil }
+        return NSImage(data: img)
+    }
+
+    /// The player's position, so the music card's progress bar starts in the right place.
+    func fetchPosition(app: String) {
+        queue.async { [weak self] in
+            let d = Self.run("tell application \"\(app)\" to return {player position, duration of current track}")
+            guard let d, d.numberOfItems >= 2 else { return }
+            let pos = d.atIndex(1)?.doubleValue ?? 0, dur = d.atIndex(2)?.doubleValue ?? 0
+            DispatchQueue.main.async {
+                guard let m = self?.model, var t = m.track, t.app == app else { return }
+                t.position = pos
+                if dur > 0 { t.duration = dur }
+                t.stamp = Date()
+                m.track = t
+            }
+        }
+    }
+
+    /// Star the current song (Apple Music's Favourites).
+    func favorite() {
+        guard model?.track?.app == "Music" else { return }
+        queue.async {
+            _ = Self.run("tell application \"Music\" to try\nset favorited of current track to true\non error\nset loved of current track to true\nend try")
+        }
+        model?.gaze.react(.happy, for: 1.2)
     }
 
     /// play/pause, next, previous
@@ -169,27 +224,68 @@ struct Artwork: View {
     }
 }
 
-/// The card that opens when you hover over the playing music.
+/// The card that opens when you hover over the playing music, or right after you ask for a song.
+/// Big artwork, title and artist, a live progress bar, and the controls.
 struct MusicCard: View {
     @ObservedObject var model: OnyxModel
     var body: some View {
         if let t = model.track {
-            HStack(spacing: 12) {
-                Artwork(image: model.artwork, size: 50, tint: model.artTint)
-                    .shadow(color: model.artTint.opacity(0.5), radius: 8)
+            HStack(spacing: 13) {
+                Artwork(image: model.artwork, size: 58, tint: model.artTint)
+                    .shadow(color: model.artTint.opacity(0.55), radius: 10)
                     .onTapGesture { model.nowPlaying?.openPlayer() }
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(t.title).font(.system(size: 13.5, weight: .semibold)).lineLimit(1)
-                    Text(t.artist).font(.system(size: 12)).foregroundStyle(.white.opacity(0.6)).lineLimit(1)
+                    .help("Open \(t.app == "Music" ? "Apple Music" : t.app)")
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 5) {
+                        Text(t.title).font(.system(size: 14, weight: .bold)).lineLimit(1)
+                        if t.app == "Music" {
+                            Button { model.nowPlaying?.favorite() } label: {
+                                Image(systemName: "star").font(.system(size: 11, weight: .semibold)).foregroundStyle(.white.opacity(0.55))
+                            }.buttonStyle(PillPress()).help("Add to Favourites")
+                        }
+                    }
+                    Text(t.album.isEmpty ? t.artist : "\(t.artist) · \(t.album)")
+                        .font(.system(size: 11.5)).foregroundStyle(.white.opacity(0.6)).lineLimit(1)
+                    if t.duration > 0 { Progress(track: t, tint: model.artTint).padding(.top, 3) }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
-                HStack(spacing: 4) {
+                HStack(spacing: 2) {
                     MediaButton(symbol: "backward.fill") { model.nowPlaying?.command("previous") }
                     MediaButton(symbol: t.playing ? "pause.fill" : "play.fill", big: true) { model.nowPlaying?.command("toggle") }
                     MediaButton(symbol: "forward.fill") { model.nowPlaying?.command("next") }
                 }
             }
             .foregroundStyle(.white)
+        }
+    }
+
+    private struct Progress: View {
+        var track: Track
+        var tint: Color
+        var body: some View {
+            TimelineView(.periodic(from: .now, by: 0.5)) { tl in
+                let e = track.elapsed(at: tl.date)
+                HStack(spacing: 7) {
+                    Text(Self.clock(e)).frame(width: 30, alignment: .leading)
+                    GeometryReader { g in
+                        ZStack(alignment: .leading) {
+                            Capsule().fill(.white.opacity(0.16))
+                            Capsule().fill(LinearGradient(colors: [tint, .white.opacity(0.9)], startPoint: .leading, endPoint: .trailing))
+                                .frame(width: max(3, g.size.width * CGFloat(e / max(1, track.duration))))
+                                .animation(.linear(duration: 0.5), value: e)
+                        }
+                    }
+                    .frame(height: 3.5)
+                    Text("-" + Self.clock(max(0, track.duration - e))).frame(width: 36, alignment: .trailing)
+                }
+                .font(.system(size: 9.5, weight: .medium, design: .rounded)).monospacedDigit()
+                .foregroundStyle(.white.opacity(0.5))
+            }
+        }
+
+        static func clock(_ s: Double) -> String {
+            let n = Int(s.rounded(.down))
+            return String(format: "%d:%02d", n / 60, n % 60)
         }
     }
 }

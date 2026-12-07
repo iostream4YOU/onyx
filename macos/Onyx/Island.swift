@@ -24,7 +24,7 @@ struct CompactIsland: View {
             .padding(.horizontal, OnyxModel.ear + (slim ? 8 : 12))
             bottom
                 .padding(.horizontal, OnyxModel.ear + 18)
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: model.island == .result ? .topLeading : .leading)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: model.island == .result || model.island == .confirm ? .topLeading : .leading)
         }
         .foregroundStyle(.white)
         .contentShape(Rectangle())
@@ -54,6 +54,8 @@ struct CompactIsland: View {
                 .foregroundStyle(model.resultOK ? Color(red: 0.35, green: 0.95, blue: 0.6) : .orange)
                 .symbolEffect(.bounce, value: model.successTick)
                 .transition(.scale.combined(with: .opacity))
+        case .confirm where !(model.confirm?.composer.isEmpty ?? true):
+            Eyes(gaze: model.gaze, meter: model.meter, state: "idle", height: 11)
         case .confirm:
             Image(systemName: "hand.raised.fill").font(.system(size: 13, weight: .semibold)).foregroundStyle(.yellow)
         case .alarm:
@@ -107,6 +109,12 @@ struct CompactIsland: View {
                 .transition(.blurReplace)
         case .working, .thinking:
             HStack(spacing: 8) {
+                if let path = OnyxModel.appPath(for: model.activeTool) {
+                    AppIcon(path: path, size: 18)
+                        .transition(.scale(scale: 0.5).combined(with: .opacity))
+                } else if model.activeTool.hasPrefix("gmail") || model.activeTool == "compose_gmail_in_brave" {
+                    GmailBadge(size: 18).transition(.scale(scale: 0.5).combined(with: .opacity))
+                }
                 Text(model.status.isEmpty ? (model.island == .thinking ? "Thinking…" : "Working…") : model.status)
                     .font(.system(size: 13.5, weight: .medium))
                     .lineLimit(1).truncationMode(.tail)
@@ -128,7 +136,11 @@ struct CompactIsland: View {
                 .transition(.blurReplace)
         case .confirm:
             if let c = model.confirm {
-                CompactConfirm(request: c, model: model).padding(.top, 6).transition(.blurReplace)
+                if c.composer.isEmpty {
+                    CompactConfirm(request: c, model: model).padding(.top, 6).transition(.blurReplace)
+                } else {
+                    ComposerCard(request: c, model: model).id(c.id).padding(.top, 8).transition(.blurReplace)
+                }
             }
         case .musicCard:
             MusicCard(model: model).padding(.top, 2).transition(.blurReplace)
@@ -335,5 +347,151 @@ struct AlarmCard: View {
             Button("Stop") { model.alarm(snooze: false) }
                 .buttonStyle(PillButton(fill: .orange, text: .black))
         }
+    }
+}
+
+
+// MARK: - App icons
+
+/// A real app's icon (Music, Maps, Messages…), so you can see which app ONYX is working in.
+struct AppIcon: View {
+    var path: String
+    var size: CGFloat
+    var body: some View {
+        Image(nsImage: NSWorkspace.shared.icon(forFile: path))
+            .resizable().interpolation(.high)
+            .frame(width: size, height: size)
+    }
+}
+
+/// Gmail has no Mac app; a small red envelope stands in for it.
+struct GmailBadge: View {
+    var size: CGFloat
+    var body: some View {
+        RoundedRectangle(cornerRadius: size * 0.26, style: .continuous)
+            .fill(LinearGradient(colors: [Color(red: 0.92, green: 0.26, blue: 0.21), Color(red: 0.78, green: 0.13, blue: 0.12)],
+                                 startPoint: .top, endPoint: .bottom))
+            .frame(width: size, height: size)
+            .overlay(Image(systemName: "envelope.fill").font(.system(size: size * 0.52, weight: .bold)).foregroundStyle(.white))
+    }
+}
+
+// MARK: - Composer
+
+/// Before ONYX sends an email or a message, it shows the draft here: every field is editable,
+/// and nothing leaves the Mac until you press Send (or say "send it").
+struct ComposerCard: View {
+    var request: ConfirmRequest
+    @ObservedObject var model: OnyxModel
+    private let to: State<String>
+    private let subject: State<String>
+    private let bodyText: State<String>
+
+    init(request: ConfirmRequest, model: OnyxModel) {
+        self.request = request
+        self.model = model
+        to = State(initialValue: request.args["to"] ?? "")
+        subject = State(initialValue: request.args["subject"] ?? "")
+        bodyText = State(initialValue: request.args["body"] ?? request.args["text"] ?? "")
+    }
+
+    private var isMail: Bool { request.composer == "mail" }
+    private var isReply: Bool { request.args["message_id"] != nil }
+    private var title: String {
+        switch request.composer {
+        case "mail": return isReply ? "Reply" : "New Message"
+        default: return "WhatsApp"
+        }
+    }
+    private var accent: Color {
+        request.composer == "whatsapp" ? Color(red: 0.15, green: 0.82, blue: 0.4)
+            : request.composer == "mail" ? Color(red: 0.26, green: 0.52, blue: 1) : Color(red: 0.2, green: 0.6, blue: 1)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            HStack(spacing: 8) {
+                icon
+                Text(title).font(.system(size: 13.5, weight: .bold))
+                Spacer()
+                Button { model.reply(false) } label: {
+                    Image(systemName: "xmark").font(.system(size: 10, weight: .bold))
+                        .frame(width: 22, height: 22).background(Circle().fill(.white.opacity(0.12)))
+                }
+                .buttonStyle(PillPress()).help("Cancel").accessibilityLabel("Cancel")
+            }
+            if !isReply {
+                HStack(spacing: 6) {
+                    Text("To").font(.system(size: 12, weight: .medium)).foregroundStyle(.white.opacity(0.45))
+                    TextField("Recipient", text: to.projectedValue)
+                        .textFieldStyle(.plain).font(.system(size: 12.5, weight: .medium))
+                        .padding(.horizontal, 9).padding(.vertical, 3)
+                        .background(Capsule().fill(accent.opacity(0.22)))
+                        .fixedSize(horizontal: true, vertical: false)
+                        .accessibilityLabel(isMail ? "Email recipients" : "Recipient")
+                    Spacer(minLength: 0)
+                }
+            }
+            if isMail && !isReply {
+                field {
+                    TextField("Subject", text: subject.projectedValue)
+                        .textFieldStyle(.plain).font(.system(size: 12.5, weight: .semibold))
+                        .accessibilityLabel("Email subject")
+                }
+            }
+            field {
+                TextField(isMail ? "Message" : "Text", text: bodyText.projectedValue, axis: .vertical)
+                    .textFieldStyle(.plain).font(.system(size: 12.5))
+                    .lineLimit(isMail ? 4...7 : 2...4)
+                    .accessibilityLabel(isMail ? "Email body" : "Message text")
+            }
+            HStack(spacing: 8) {
+                Text("Or say “send it”").font(.system(size: 11)).foregroundStyle(.white.opacity(0.4))
+                Button {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(bodyText.wrappedValue, forType: .string)
+                } label: { Image(systemName: "doc.on.doc").font(.system(size: 11, weight: .semibold)) }
+                    .buttonStyle(PillPress()).foregroundStyle(.white.opacity(0.5)).help("Copy the text")
+                Spacer()
+                Button { send() } label: {
+                    HStack(spacing: 5) {
+                        Text("Send")
+                        Image(systemName: "paperplane.fill").font(.system(size: 10.5, weight: .bold))
+                    }
+                }
+                .buttonStyle(PillButton(fill: accent, text: .white))
+                .keyboardShortcut(.return, modifiers: .command)
+                .disabled(to.wrappedValue.trimmingCharacters(in: .whitespaces).isEmpty && !isReply)
+                .accessibilityLabel("Send")
+            }
+        }
+        .foregroundStyle(.white)
+    }
+
+    @ViewBuilder private var icon: some View {
+        if isMail {
+            GmailBadge(size: 20)
+        } else if let path = OnyxModel.appPath(for: request.tool) {
+            AppIcon(path: path, size: 20)
+        } else {
+            Image(systemName: "message.fill").foregroundStyle(accent)
+        }
+    }
+
+    private func field<C: View>(@ViewBuilder _ content: () -> C) -> some View {
+        content()
+            .padding(.horizontal, 10).padding(.vertical, 6)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(.white.opacity(0.07)))
+            .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).stroke(.white.opacity(0.08), lineWidth: 0.7))
+    }
+
+    private func send() {
+        var edits = request.args
+        if edits["to"] != nil { edits["to"] = to.wrappedValue.trimmingCharacters(in: .whitespaces) }
+        if edits["subject"] != nil { edits["subject"] = subject.wrappedValue }
+        if edits["body"] != nil { edits["body"] = bodyText.wrappedValue }
+        if edits["text"] != nil { edits["text"] = bodyText.wrappedValue }
+        model.reply(true, edits: edits)
     }
 }

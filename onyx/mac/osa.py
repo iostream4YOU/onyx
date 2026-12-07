@@ -62,6 +62,26 @@ def frontmost_app() -> str:
         return ""
 
 
+def front_window_title() -> str:
+    """Title of the frontmost app's focused window ("Inbox (3) - you@gmail.com - Gmail"), or "".
+    Reads it through Accessibility, which ONYX already has; takes a few milliseconds."""
+    try:
+        import ApplicationServices as AS
+        from AppKit import NSWorkspace
+
+        app = NSWorkspace.sharedWorkspace().frontmostApplication()
+        if not app:
+            return ""
+        root = AS.AXUIElementCreateApplication(app.processIdentifier())
+        err, win = AS.AXUIElementCopyAttributeValue(root, "AXFocusedWindow", None)
+        if err != 0 or win is None:
+            return ""
+        err, title = AS.AXUIElementCopyAttributeValue(win, "AXTitle", None)
+        return str(title) if err == 0 and title else ""
+    except Exception:
+        return ""
+
+
 def _refresh_workspace() -> None:
     """NSWorkspace only learns about launched/quit apps while a run loop turns. The notch engine runs
     one on its main thread; anything else calling from the main thread (the CLI) turns it briefly."""

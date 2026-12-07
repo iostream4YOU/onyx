@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import datetime as dt
 import difflib
+import inspect
 import json
 import re
 import time
@@ -100,6 +101,8 @@ _SCREEN_OVERVIEW = re.compile(
 
 
 def screen_prefetch(request: str) -> ToolCall | None:
+    if re.search(r"\b(?:under (?:my |the )?(?:cursor|pointer)|(?:am i|i am|i[’']m) (?:pointing at|hovering over))\b", request, re.I):
+        return ToolCall("read_pointed_item", {})
     if _SCREEN_OVERVIEW.fullmatch(request.strip().replace("’", "'")):
         return ToolCall("look_at_screen", {"scope": "all"})
     if _CURRENT_SCREEN.search(request):
@@ -235,6 +238,20 @@ class Agent:
         # instruction planted there could fire now. Inherit the taint.
         result.tainted = self.history_tainted()
         history = self.history
+        subject = request + " " + (self._request if history else "")
+        from onyx import connectors
+
+        extra = connectors.route(subject)
+        if re.search(r"\bg[ -]?mail\b", subject, re.I) and re.search(r"\b(?:brave|browser)\b", request, re.I) \
+                and "compose_gmail_in_brave" not in extra:
+            extra.append("compose_gmail_in_brave")
+        if re.search(r"\bgoogle (?:docs?|documents?)\b", subject, re.I):
+            extra.extend(("create_google_doc", "append_google_doc", "read_google_doc"))
+        if re.search(r"\bgoogle tasks?\b", subject, re.I):
+            extra.extend(("list_google_tasks", "add_google_task", "complete_google_task"))
+        if _SELECTION.search(subject):
+            extra.append("replace_selected_text")
+        schemas = self._schemas + [self.tools.get(name).schema() for name in extra if name in self.tools]
         self._request = request
 
         # Prefetch: when a request clearly needs some data first ("search what I selected", a question about
@@ -267,7 +284,7 @@ class Agent:
                     stream.feed(d)
 
             try:
-                raw, stats = self.llm.generate(self.system_messages() + history + turn, self._schemas, on_delta=on_delta)
+                raw, stats = self.llm.generate(self.system_messages() + history + turn, schemas, on_delta=on_delta)
             except Cancelled:
                 result.cancelled = True
                 break
@@ -425,7 +442,16 @@ class Agent:
             return finish("deny", False, f"Blocked by the safety policy: {verdict.reason}. Tell the user; don't retry.")
 
         if verdict.decision == Decision.CONFIRM:
-            approved = self.confirm(self.describe(t.name, args), verdict.reason)
+            approved = self._ask(t.name, args, verdict.reason)
+            if isinstance(approved, dict):
+                # The user edited the draft in the composer (recipient, subject, text) before approving.
+                edits = {k: v for k, v in approved.items() if k in args and isinstance(v, str) and isinstance(args[k], str)}
+                fixed, problems = validate_args(t, {**args, **edits})
+                if problems:
+                    return finish("declined", False, f"The edited request was invalid: {'; '.join(problems)}.")
+                args.clear()
+                args.update(fixed)
+                approved = True
             if not approved:
                 self._log(t.name, args, "declined", reason=verdict.reason)
                 return finish("declined", False, "The user declined this action. Don't retry it; acknowledge briefly.")
@@ -449,6 +475,17 @@ class Agent:
             result.tainted = True
         return finish("allow" if verdict.decision == Decision.ALLOW else "confirmed", True, text,
                       model_text=wrap_untrusted(t.name, text, self._request) if t.untrusted else None)
+
+    def _ask(self, name: str, args: dict, reason: str):
+        """Ask the user to approve a call. A confirm function that accepts the tool and its arguments
+        can show an editable composer and return the edited fields (a dict) instead of True."""
+        try:
+            params = inspect.signature(self.confirm).parameters
+        except (TypeError, ValueError):
+            params = {}
+        if "tool" in params or any(p.kind == p.VAR_KEYWORD for p in params.values()):
+            return self.confirm(self.describe(name, args), reason, tool=name, args=dict(args))
+        return self.confirm(self.describe(name, args), reason)
 
     def _log(self, name: str, args: dict, status: str, **kw) -> None:
         if self.journal is not None and name not in self.mocks:

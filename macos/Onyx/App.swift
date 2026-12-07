@@ -17,6 +17,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var controller: NotchController!
     var backend: Backend!
     var statusMenu: StatusMenu!
+    var hub: HubController!
 
     func applicationWillFinishLaunching(_ notification: Notification) {
         signal(SIGPIPE, SIG_IGN)
@@ -30,6 +31,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         model.backend = backend
         controller = NotchController(model: model)
         statusMenu = StatusMenu(model: model)
+        hub = HubController(model: model)
+        model.openHub = { [weak self] in self?.hub.show() }
         backend.start()
     }
 
@@ -46,6 +49,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         switch url.host ?? "" {
         case "open": model.expand(focus: true)
         case "close": model.collapse()
+        case "hub":
+            let page = HubPage.allCases.first { $0.rawValue.lowercased() == url.path.trimmingCharacters(in: CharacterSet(charactersIn: "/")).lowercased() } ?? .home
+            hub.show(page: page)
         case "listen": model.listen()
         case "ask":
             if let q = url.queryItems?.first(where: { $0.name == "q" })?.value {

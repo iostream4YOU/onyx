@@ -37,6 +37,9 @@ struct NotchShape: Shape {
 struct NotchView: View {
     @ObservedObject var model: OnyxModel
 
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
     var body: some View {
         let size = model.shapeSize
         let island = model.island
@@ -48,10 +51,25 @@ struct NotchView: View {
             // Always present so it grows with the shape; paused and invisible unless the model is thinking.
             EdgeGlow(top: top, bottom: bottom, colors: [Color(red: 0.25, green: 0.85, blue: 1), Color(red: 0.55, green: 0.4, blue: 1),
                                                        Color(red: 1, green: 0.35, blue: 0.75), Color(red: 1, green: 0.7, blue: 0.3)],
-                     active: island == .thinking)
+                     active: !reduceMotion && [.thinking, .listening, .dictating].contains(island))
                 .frame(width: size.width, height: size.height)
-            NotchShape(topRadius: top, bottomRadius: bottom)
-                .fill(Color.black)
+            let shape = NotchShape(topRadius: top, bottomRadius: bottom)
+            Group {
+                if island == .idle || reduceTransparency {
+                    shape.fill(Color.black)
+                } else if #available(macOS 26.0, *) {
+                    Color.clear.glassEffect(.regular.tint(.black.opacity(0.56)), in: shape)
+                } else {
+                    shape.fill(.ultraThinMaterial).overlay(shape.fill(.black.opacity(0.52)))
+                }
+            }
+                .overlay {
+                    if island != .idle {
+                        NotchShape(topRadius: top, bottomRadius: bottom, open: true)
+                            .stroke(LinearGradient(colors: [.white.opacity(0.08), .cyan.opacity(0.40), .white.opacity(0.18)],
+                                                   startPoint: .topLeading, endPoint: .bottomTrailing), lineWidth: 0.9)
+                    }
+                }
                 .overlay {
                     // The music card takes on the cover's colour, softly, from the bottom.
                     if island == .musicCard {
@@ -203,18 +221,35 @@ struct Waveform: View {
 struct ExpandedView: View {
     @ObservedObject var model: OnyxModel
     @FocusState private var focused: Bool
+    private let browsing = State(initialValue: false)
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Header(model: model)
+            Header(model: model, browsing: browsing.projectedValue)
             Divider().overlay(Color.white.opacity(0.08))
             if model.state == "teaching" {
                 TeachBanner(model: model).transition(.move(edge: .top).combined(with: .opacity))
             }
-            Conversation(model: model)
+            if browsing.wrappedValue && model.confirm == nil {
+                ActionLibrary(model: model) { example in
+                    model.input = example
+                    browsing.wrappedValue = false
+                    focused = true
+                }
+            } else {
+                Conversation(model: model)
+            }
             if let c = model.confirm {
-                ConfirmCard(request: c, model: model)
-                    .transition(.move(edge: .bottom).combined(with: .opacity))
+                Group {
+                    if c.composer.isEmpty {
+                        ConfirmCard(request: c, model: model)
+                    } else {
+                        ComposerCard(request: c, model: model).id(c.id)
+                            .padding(12)
+                            .background(RoundedRectangle(cornerRadius: 14).fill(Color.white.opacity(0.05)))
+                    }
+                }
+                .transition(.move(edge: .bottom).combined(with: .opacity))
             }
             if !model.pending.isEmpty {
                 PendingAttachments(model: model).transition(.opacity)
@@ -249,6 +284,7 @@ struct ExpandedView: View {
 
 struct Header: View {
     @ObservedObject var model: OnyxModel
+    @Binding var browsing: Bool
 
     var body: some View {
         HStack(spacing: 8) {
@@ -259,6 +295,8 @@ struct Header: View {
                 Text(model.stateLabel).font(.system(size: 11)).foregroundStyle(.white.opacity(0.55)).lineLimit(1)
             }
             Spacer()
+            IconToggle(symbolOn: "square.grid.2x2.fill", symbolOff: "square.grid.2x2", on: browsing,
+                       help: "Apps and actions") { browsing.toggle() }
             IconToggle(symbolOn: "waveform.circle.fill", symbolOff: "waveform.circle", on: model.handsFree,
                        help: model.handsFree ? "Listening for “Onyx” (click to stop)" : "Wake word off (click to listen for “Onyx”)") {
                 model.setToggle("hands_free", !model.handsFree)
@@ -278,6 +316,9 @@ struct Header: View {
             IconToggle(symbolOn: "record.circle.fill", symbolOff: "record.circle", on: model.state == "teaching",
                        help: model.state == "teaching" ? "Stop and save the skill" : "Teach ONYX a task by doing it once") {
                 model.teach(model.state != "teaching")
+            }
+            IconButton(symbol: "macwindow", help: "Open the Hub: history, dictation, apps, settings (⌘,)") {
+                model.collapse(); model.openHub?()
             }
             IconButton(symbol: "arrow.uturn.backward", help: "Undo ONYX's last change") { model.undo() }
             IconButton(symbol: "trash", help: "Clear the conversation (⌘K)") { model.clearConversation() }
@@ -481,6 +522,11 @@ struct ToolChipView: View {
                 }
             }
             .font(.system(size: 9, weight: .bold))
+            if let path = OnyxModel.appPath(for: chip.name) {
+                AppIcon(path: path, size: 14)
+            } else if chip.name.hasPrefix("gmail") || chip.name == "compose_gmail_in_brave" {
+                GmailBadge(size: 14)
+            }
             Text(chip.name.replacingOccurrences(of: "_", with: " ")).font(.system(size: 11, weight: .semibold))
             if !chip.detail.isEmpty {
                 Text(chip.detail).font(.system(size: 11)).foregroundStyle(.white.opacity(0.5)).lineLimit(1)
@@ -561,6 +607,8 @@ struct InputBar: View {
 
     var body: some View {
         HStack(spacing: 10) {
+            IconButton(symbol: "viewfinder", help: "Drag over a screen region to attach it") { model.selectRegion() }
+                .disabled(!model.ready || model.confirm != nil)
             Button { model.choose() } label: {
                 Image(systemName: "plus").font(.system(size: 13, weight: .bold)).foregroundStyle(.white.opacity(0.8))
                     .frame(width: 26, height: 26).background(Circle().fill(Color.white.opacity(0.1)))

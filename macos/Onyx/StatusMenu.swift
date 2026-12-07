@@ -56,6 +56,7 @@ final class StatusMenu: NSObject, NSMenuDelegate {
         menu.addItem(.separator())
 
         menu.addItem(entry("Open ONYX", #selector(open), key: ""))
+        menu.addItem(entry("Open Hub…", #selector(openHub), key: ","))
         menu.addItem(entry("Talk to ONYX", #selector(talk), key: ""))
         let hint = NSMenuItem(title: "Hold right ⌘ to talk · right ⌥ to dictate", action: nil, keyEquivalent: "")
         hint.isEnabled = false
@@ -89,6 +90,7 @@ final class StatusMenu: NSObject, NSMenuDelegate {
 
     @objc private func open() { model?.expand(focus: true, why: "menu bar") }
     @objc private func talk() { model?.listen() }
+    @objc private func openHub() { model?.openHub?() }
     @objc private func undo() { model?.undo() }
     @objc private func toggleSpeak() { if let m = model { m.setToggle("speak", !m.speak) } }
     @objc private func toggleWake() { if let m = model { m.setToggle("hands_free", !m.handsFree) } }

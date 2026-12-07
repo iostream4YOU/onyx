@@ -3,8 +3,9 @@ answers come from the continuously updated view of the screen."""
 
 from __future__ import annotations
 
-import threading
 import re
+import threading
+from difflib import SequenceMatcher
 from typing import Literal
 
 from onyx.safety.journal import undo_handler
@@ -54,6 +55,45 @@ def look_at_screen(scope: Literal["all", "front window"] = "all") -> str:
     return _live().describe_now(scope)
 
 
+def _visible_editor_text(app: str) -> str:
+    """Ask the focused editor for just the characters it currently displays."""
+    from onyx.mac.osa import MacError
+    from onyx.tools.ui import _AS, _app_pid, _attr, is_trusted
+
+    if not is_trusted():
+        return ""
+    try:
+        pid, _ = _app_pid(app)
+        ax = _AS()
+        root = ax.AXUIElementCreateApplication(pid)
+        ax.AXUIElementSetMessagingTimeout(root, 0.15)
+        editor = _attr(root, "AXFocusedUIElement")
+        if (editor is None or _attr(editor, "AXRole") != "AXTextArea"
+                or _attr(editor, "AXSubrole") == "AXSecureTextField"):
+            return ""
+        visible = _attr(editor, "AXVisibleCharacterRange")
+        if visible is None:
+            return ""
+        error, value = ax.AXUIElementCopyParameterizedAttributeValue(editor, "AXStringForRange", visible, None)
+        return value[:4000] if error == 0 and isinstance(value, str) and frontmost_app() == app else ""
+    except (MacError, AttributeError, TypeError):
+        return ""
+
+
+def _check_excerpt(excerpt: str, visible_text: str) -> str:
+    """Correct OCR only when visible text has one clear near match."""
+    if len(excerpt) < 12:
+        return excerpt
+    best = sorted(
+        ((SequenceMatcher(None, excerpt, line, autojunk=False).ratio(), line)
+         for line in {" ".join(s.split()) for s in visible_text.splitlines()} if line),
+        reverse=True,
+    )
+    if best and best[0][0] >= 0.8 and (len(best) == 1 or best[0][0] - best[1][0] >= 0.08):
+        return best[0][1]
+    return excerpt
+
+
 @tool(untrusted=True, hidden=True, max_output=300)
 def screen_overview() -> str:
     """Name the foreground app and read a short excerpt from its visible window."""
@@ -82,6 +122,7 @@ def screen_overview() -> str:
     excerpt = next((line for line in readable if re.match(r"(?:[\w.]+(?:Error|Exception)\b|error\b)", line, re.I)),
                    readable[0] if readable else "")
     if excerpt:
+        excerpt = _check_excerpt(excerpt, _visible_editor_text(app))
         short = excerpt if len(excerpt) <= 140 else excerpt[:137].rsplit(" ", 1)[0] + "…"
         return f"{heading} I can read “{short}”"
     title = " ".join(window.title.split())[:120]

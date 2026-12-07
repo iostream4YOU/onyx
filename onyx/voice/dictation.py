@@ -22,6 +22,8 @@ _PUNCT = [
 ]
 _SCRATCH = re.compile(r"(?:^|(?<=[.!?\n]))[^.!?\n]*?[,.]?\s*\b(?:scratch that|delete that|strike that)\b[.,!]?\s*", re.I)
 _CORRECT = re.compile(r"[,]?\s*\b(?:no wait|no,? wait|sorry|actually,? make (?:that|it)|make that|i mean|or rather|correction)\b[,]?\s+", re.I)
+_WEEKDAY = r"(?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday)"
+_WEEKDAY_CORRECTION = re.compile(rf"\b{_WEEKDAY}[,.]?\s+actually[,]?\s+({_WEEKDAY})(?=[.!?]|$)", re.I)
 
 
 def _apply_corrections(text: str) -> str:
@@ -61,6 +63,7 @@ def clean(text: str) -> str:
     t = " " + " ".join(text.split()) + " "
     t = _FILLERS.sub("", t)
     t = _SCRATCH.sub("", t)
+    t = _WEEKDAY_CORRECTION.sub(lambda match: match[1].capitalize(), t.strip())
     t = _apply_corrections(t)
     t = re.sub(r"\s*\bbullet(?: point)?\s+", "\n• ", t, flags=re.I)
     for pat, rep in _PUNCT:
