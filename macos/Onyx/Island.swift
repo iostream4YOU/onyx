@@ -218,7 +218,7 @@ struct PillButton: ButtonStyle {
             .font(.system(size: 12, weight: .bold))
             .foregroundStyle(text)
             .padding(.horizontal, 14).padding(.vertical, 5)
-            .background(Capsule().fill(fill))
+            .modifier(PillLook(fill: fill, prominent: text == .black))
             .scaleEffect(configuration.isPressed ? 0.94 : 1)
             .animation(.spring(response: 0.2, dampingFraction: 0.6), value: configuration.isPressed)
     }
@@ -249,7 +249,7 @@ struct ArcSpinner: View {
                 .trim(from: 0.08, to: 0.08 + 0.55 + 0.2 * sin(t * 2.4))
                 .stroke(AngularGradient(colors: [color.opacity(0), color], center: .center),
                         style: StrokeStyle(lineWidth: 2.2, lineCap: .round))
-                .rotationEffect(.degrees(t * 360 * 1.1))
+                .rotationEffect(.degrees((t * 396).truncatingRemainder(dividingBy: 360)))
         }
     }
 }
@@ -277,30 +277,6 @@ struct Shimmer: ViewModifier {
 
 extension View {
     func shimmer() -> some View { modifier(Shimmer()) }
-}
-
-/// A soft rotating glow around the island while the model thinks.
-struct EdgeGlow: View {
-    var top: CGFloat
-    var bottom: CGFloat
-    var colors: [Color]
-    var active: Bool
-
-    var body: some View {
-        TimelineView(.animation(minimumInterval: nil, paused: !active)) { tl in
-            let angle = (tl.date.timeIntervalSinceReferenceDate * 110).truncatingRemainder(dividingBy: 360)
-            let gradient = AngularGradient(colors: colors + [colors[0]], center: .center, angle: .degrees(angle))
-            ZStack {
-                NotchShape(topRadius: top, bottomRadius: bottom, open: true)
-                    .stroke(gradient, lineWidth: 3.5).blur(radius: 8)
-                NotchShape(topRadius: top, bottomRadius: bottom, open: true)
-                    .stroke(gradient, lineWidth: 1.1)
-            }
-        }
-        .opacity(active ? 1 : 0)
-        .animation(.easeInOut(duration: 0.45), value: active)
-        .allowsHitTesting(false)
-    }
 }
 
 /// When something is done, a bright comet runs once around the island's edge.
@@ -482,8 +458,7 @@ struct ComposerCard: View {
         content()
             .padding(.horizontal, 10).padding(.vertical, 6)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(.white.opacity(0.07)))
-            .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).stroke(.white.opacity(0.08), lineWidth: 0.7))
+            .softGlass(RoundedRectangle(cornerRadius: 10, style: .continuous), strength: 0.8)
     }
 
     private func send() {

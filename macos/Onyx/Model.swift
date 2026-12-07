@@ -375,6 +375,10 @@ final class OnyxModel: ObservableObject {
             steps = [(0, ["type": "timer", "label": "Tea", "seconds": 65, "ends": Date().timeIntervalSince1970 + 65])]
         case "confirm":
             steps = [(0, ["type": "confirm", "id": "preview", "what": "send “On my way” to Mom", "why": "it sends a message"])]
+        case "compose":  // the WhatsApp composer card, with made-up details
+            steps = [(0, ["type": "confirm", "id": "preview", "what": "WhatsApp Alex", "why": "it sends a message",
+                          "tool": "send_text_message", "composer": "whatsapp",
+                          "args": ["to": "Alex Rao", "text": "Running 10 minutes late, see you at 6!"]])]
         case "clear":
             confirm = nil
             steps = []

@@ -37,7 +37,6 @@ struct NotchShape: Shape {
 struct NotchView: View {
     @ObservedObject var model: OnyxModel
 
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
@@ -47,27 +46,19 @@ struct NotchView: View {
         let top: CGFloat = island == .expanded ? OnyxModel.ear : (compact ? 10 : 6)
         let bottom: CGFloat = island == .expanded ? 28 : (compact ? (island == .timer || island == .music ? 12 : 22) : 10)
         ZStack(alignment: .top) {
-            // Glow behind the shape while the model is thinking.
-            // Always present so it grows with the shape; paused and invisible unless the model is thinking.
-            EdgeGlow(top: top, bottom: bottom, colors: [Color(red: 0.25, green: 0.85, blue: 1), Color(red: 0.55, green: 0.4, blue: 1),
-                                                       Color(red: 1, green: 0.35, blue: 0.75), Color(red: 1, green: 0.7, blue: 0.3)],
-                     active: !reduceMotion && [.thinking, .listening, .dictating].contains(island))
-                .frame(width: size.width, height: size.height)
             let shape = NotchShape(topRadius: top, bottomRadius: bottom)
-            Group {
-                if island == .idle || reduceTransparency {
-                    shape.fill(Color.black)
-                } else if #available(macOS 26.0, *) {
-                    Color.clear.glassEffect(.regular.tint(.black.opacity(0.56)), in: shape)
-                } else {
-                    shape.fill(.ultraThinMaterial).overlay(shape.fill(.black.opacity(0.52)))
-                }
-            }
+            // Pure AMOLED black, never translucent, so the island is the same black as the notch cut-out.
+            shape.fill(Onyx.black)
                 .overlay {
+                    // A glass lip: no line at the top where it meets the notch, a thin catch-light along
+                    // the lower edge and corners, like the edge of a black glass slab.
                     if island != .idle {
                         NotchShape(topRadius: top, bottomRadius: bottom, open: true)
-                            .stroke(LinearGradient(colors: [.white.opacity(0.08), .cyan.opacity(0.40), .white.opacity(0.18)],
-                                                   startPoint: .topLeading, endPoint: .bottomTrailing), lineWidth: 0.9)
+                            .stroke(LinearGradient(stops: [.init(color: .clear, location: 0),
+                                                           .init(color: .clear, location: min(0.6, model.notchSize.height / max(1, size.height))),
+                                                           .init(color: .white.opacity(0.10), location: 0.8),
+                                                           .init(color: .white.opacity(0.26), location: 1)],
+                                                   startPoint: .top, endPoint: .bottom), lineWidth: 0.8)
                     }
                 }
                 .overlay {
@@ -82,6 +73,11 @@ struct NotchView: View {
                 .shadow(color: island == .expanded || compact ? .black.opacity(0.45) : Color(red: 0.4, green: 0.6, blue: 1).opacity(island == .peek ? 0.55 : 0),
                         radius: island == .expanded ? 18 : (compact ? 10 : 6), y: island == .expanded ? 8 : 3)
 
+            // Siri-style glow while you talk and while ONYX thinks: over the black, under the content.
+            // Always present so it grows with the shape; paused and invisible otherwise.
+            SiriGlow(top: top, bottom: bottom,
+                     active: !reduceMotion && [.thinking, .listening, .dictating].contains(island), meter: model.meter)
+                .frame(width: size.width, height: size.height)
 
             Group {
                 if island == .expanded {
@@ -246,7 +242,7 @@ struct ExpandedView: View {
                     } else {
                         ComposerCard(request: c, model: model).id(c.id)
                             .padding(12)
-                            .background(RoundedRectangle(cornerRadius: 14).fill(Color.white.opacity(0.05)))
+                            .liquidGlass(cornerRadius: 18)
                     }
                 }
                 .transition(.move(edge: .bottom).combined(with: .opacity))
@@ -353,9 +349,9 @@ struct IconButton: View {
         Button(action: action) {
             Image(systemName: symbol)
                 .font(.system(size: 12, weight: .semibold))
-                .foregroundStyle(.white.opacity(hover.wrappedValue ? 0.9 : 0.55))
+                .foregroundStyle(.white.opacity(hover.wrappedValue ? 0.9 : 0.6))
                 .frame(width: 24, height: 24)
-                .background(Circle().fill(Color.white.opacity(hover.wrappedValue ? 0.14 : 0.07)))
+                .softGlass(Circle(), strength: hover.wrappedValue ? 1.4 : 0.8)
         }
         .buttonStyle(.plain)
         .onHover { hover.wrappedValue = $0 }
@@ -534,8 +530,7 @@ struct ToolChipView: View {
             if chip.ms > 0 { Text("\(chip.ms) ms").font(.system(size: 10)).foregroundStyle(.white.opacity(0.35)) }
         }
         .padding(.horizontal, 8).padding(.vertical, 4)
-        .background(Capsule().fill(tint.opacity(0.16)))
-        .overlay(Capsule().stroke(tint.opacity(0.35), lineWidth: 0.5))
+        .liquidGlass(Capsule(), tint: chip.risk >= 1 ? tint : nil)
     }
 
     private var tint: Color { chip.risk >= 2 ? .yellow : chip.risk == 1 ? Color(red: 0.3, green: 0.8, blue: 1) : .white }
@@ -555,7 +550,7 @@ struct PendingAttachments: View {
                         }.buttonStyle(.plain).help("Remove")
                     }
                     .padding(.leading, 4).padding(.trailing, 8).padding(.vertical, 4)
-                    .background(RoundedRectangle(cornerRadius: 10).fill(Color.white.opacity(0.08)))
+                    .liquidGlass(cornerRadius: 12)
                 }
             }
         }
@@ -588,16 +583,15 @@ struct ConfirmCard: View {
             Button("Deny") { model.reply(false) }
                 .buttonStyle(.plain).font(.system(size: 12, weight: .semibold))
                 .padding(.horizontal, 12).padding(.vertical, 6)
-                .background(Capsule().fill(Color.white.opacity(0.12)))
+                .softGlass(Capsule())
                 .keyboardShortcut(.cancelAction)
             Button("Allow") { model.reply(true) }
                 .buttonStyle(.plain).font(.system(size: 12, weight: .bold)).foregroundStyle(.black)
                 .padding(.horizontal, 14).padding(.vertical, 6)
-                .background(Capsule().fill(Color.yellow))
+                .jelly(.yellow)
         }
         .padding(12)
-        .background(RoundedRectangle(cornerRadius: 14).fill(Color.yellow.opacity(0.1)))
-        .overlay(RoundedRectangle(cornerRadius: 14).stroke(Color.yellow.opacity(0.45), lineWidth: 1))
+        .liquidGlass(cornerRadius: 18, tint: .yellow)
     }
 }
 
@@ -611,7 +605,7 @@ struct InputBar: View {
                 .disabled(!model.ready || model.confirm != nil)
             Button { model.choose() } label: {
                 Image(systemName: "plus").font(.system(size: 13, weight: .bold)).foregroundStyle(.white.opacity(0.8))
-                    .frame(width: 26, height: 26).background(Circle().fill(Color.white.opacity(0.1)))
+                    .frame(width: 26, height: 26).softGlass(Circle())
             }
             .buttonStyle(.plain)
             .help("Attach a PDF, image or document (or drag it here, or paste with ⌘V)")
@@ -631,15 +625,14 @@ struct InputBar: View {
                     .font(.system(size: 13, weight: .bold))
                     .foregroundStyle(model.state == "listening" || !(model.input.isEmpty && model.pending.isEmpty) ? .black : .white)
                     .frame(width: 30, height: 30)
-                    .background(Circle().fill(model.state == "listening" || !(model.input.isEmpty && model.pending.isEmpty)
-                                              ? Color(red: 0.35, green: 0.85, blue: 1) : Color.white.opacity(0.12)))
+                    .modifier(SendButtonLook(prominent: model.state == "listening" || !(model.input.isEmpty && model.pending.isEmpty)))
             }
             .buttonStyle(.plain)
             .disabled(!model.ready)
             .help(model.input.isEmpty && model.pending.isEmpty ? "Talk to ONYX" : "Send (Return)")
         }
         .padding(.horizontal, 10).padding(.vertical, 6)
-        .background(RoundedRectangle(cornerRadius: 16).fill(Color.white.opacity(0.07)))
+        .liquidGlass(cornerRadius: 20, interactive: true)
         .overlay(alignment: .bottomTrailing) {
             if !model.footnote.isEmpty || !model.stats.isEmpty {
                 Text(model.footnote.isEmpty ? model.stats : model.footnote)
