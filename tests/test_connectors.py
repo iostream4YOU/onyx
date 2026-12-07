@@ -256,6 +256,7 @@ def test_whatsapp_sends_through_the_shortcut_when_added(monkeypatch):
     from onyx.tools import messaging
 
     runs = []
+    monkeypatch.setattr("onyx.tools.contacts._region_code", lambda: "91")  # not the test machine's region
     monkeypatch.setattr(shortcuts, "installed", lambda name: True)
     monkeypatch.setattr(shortcuts, "run", lambda name, payload, timeout=30: runs.append((name, payload)) or "")
     monkeypatch.setattr(messaging, "_whatsapp_send_in_app", lambda *a: (_ for _ in ()).throw(AssertionError("opened the app")))
