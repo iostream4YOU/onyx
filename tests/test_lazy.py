@@ -49,11 +49,20 @@ def test_unloads_when_idle_and_reloads_on_demand():
 
 
 def test_never_unloads_in_the_middle_of_a_generation():
-    llm = LazyLLM(FakeModel, idle_s=0)
+    started, release = threading.Event(), threading.Event()
+
+    class SlowModel(FakeModel):  # holds the generation open until the test says so, no timing guesses
+        def generate(self, messages, tools, on_delta=None, max_tokens=None):
+            started.set()
+            release.wait(5)
+            return "hi", None
+
+    llm = LazyLLM(SlowModel, idle_s=0)
     t = threading.Thread(target=llm.generate, args=([], []))
     t.start()
-    time.sleep(0.02)
+    assert started.wait(5)
     assert llm.unload() is False  # busy
+    release.set()
     t.join()
     assert llm.unload() is True
 
